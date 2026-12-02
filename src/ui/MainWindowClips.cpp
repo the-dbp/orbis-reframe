@@ -239,7 +239,7 @@ void MainWindow::startSourceClip()
 {
     if (!inClipMode()) {
         m_editToolbar->showNotice(
-            tr("I starts a clip in a 360 video's preview: open one from the Media tab"), false);
+            tr("The letter I starts a clip in a 360 video's preview: open one from the Media tab"), false);
         return;
     }
     const qint64 at = m_sourcePositionMs;
@@ -264,7 +264,7 @@ void MainWindow::endSourceClip()
 {
     const MediaClip *mc = selectedSourceClip();
     if (!mc) {
-        m_editToolbar->showNotice(tr("O ends the selected clip: select one, or start one with I"),
+        m_editToolbar->showNotice(tr("The letter O ends the selected clip: select one, or start one with the letter I"),
                                   false);
         return;
     }
@@ -311,7 +311,7 @@ bool MainWindow::keySourceClip(KeyEdit what)
         return false;
     if (!selectedSourceClip()) {
         m_editToolbar->showNotice(
-            tr("The video itself takes no keyframes: select a clip, or start one with I"), false);
+            tr("The video itself takes no keyframes: select a clip, or start one with the letter I"), false);
         return true;
     }
     const qint64 at = m_sourcePositionMs;

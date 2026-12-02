@@ -31,7 +31,7 @@ shortcuts.
 | `M` | Add a highlight mark at the playhead, on the clip under it (in a file previewed from the **Media** tab, on the file). |
 | `Shift+M` | Delete the highlight mark at the playhead; one set while recording is hidden. |
 | `Esc` | Clear the selection. While picking a part to export (**Export range** on the toolbar above the timeline): stop picking. While drawing a box for Track subject or Blur a plate: cancel it. In full screen: leave full screen. While a Media tab file previews: back to the timeline (in clip mode with a clip selected: back to the video first). |
-| `I` / `O` | In clip mode (a 360° video previewed): start a clip at the playhead / end the selected clip there. See [Clip mode](main-window.md#clip-mode). |
+| `I` / `O` (the letters) | In clip mode (a 360° video previewed): start a clip at the playhead / end the selected clip there. See [Clip mode](main-window.md#clip-mode). |
 | `Ctrl+Z` | Undo. |
 | `Ctrl+Shift+Z` | Redo. |
 

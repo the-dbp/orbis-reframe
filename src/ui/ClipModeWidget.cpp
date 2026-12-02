@@ -408,9 +408,9 @@ void ClipModeWidget::paintEvent(QPaintEvent *)
     p.setPen(tc.textDim);
     const QString hint =
         m_clips.isEmpty()
-            ? tr("I starts a clip at the playhead, O ends it")
+            ? tr("Press the letter I to start a clip at the playhead, the letter O to end it")
             : tr("Click a clip to select it, again to move the playhead · drag an edge to trim "
-                 "· I starts a clip, O ends it · Esc: the video");
+                 "· letter I starts a clip, letter O ends it · Esc: the video");
     const int hintLeft = kSide + titleW + 16;
     p.drawText(QRect(hintLeft, 0, m_back->x() - hintLeft - 8, kHeaderH), Qt::AlignVCenter,
                fm.elidedText(hint, Qt::ElideRight, m_back->x() - hintLeft - 8));
