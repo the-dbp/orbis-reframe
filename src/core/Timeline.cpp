@@ -364,6 +364,34 @@ int Timeline::splitClip(int clipId, qint64 atSourceMs)
     return right.id;
 }
 
+void Timeline::applyClipEdits(int clipId, const ClipItem &from)
+{
+    if (!clipById(clipId))
+        return;
+    // In then out, from the whole file: the min-gap clamp doesn't fight a
+    // valid pair (as a project load sets them).
+    setClipTrimIn(clipId, from.trimInMs);
+    setClipTrimOut(clipId, from.trimOutMs);
+    setClipColor(clipId, from.color);
+    setClipEffects(clipId, from.effects);
+    setClipStabilization(clipId, from.stabilization);
+    setClipBlurPlates(clipId, from.blurPlates);
+    setClipPlateScan(clipId, from.plateScan);
+    setClipBlurRemovals(clipId, from.blurRemovals);
+    setClipBlurAdditions(clipId, from.blurAdditions);
+    setClipSpeed(clipId, from.speed);
+    setClipMarks(clipId, from.marks, from.hiddenMarks);
+    for (int pane = 0; pane < pane::kMaxPanes; ++pane) {
+        const QList<ReframeKey> &keys = from.paneTrack(pane).keys();
+        for (const ReframeKey &k : keys)
+            upsertClipReframeKey(clipId, k.timeMs, k.pose, pane);
+        for (const ReframeKey &k : keys) // once the next key is in
+            if (k.ease != keytrack::Ease::Linear)
+                setClipReframeEase(clipId, k.timeMs, k.ease, pane);
+    }
+    setClipSplit(clipId, from.split);
+}
+
 int Timeline::duplicateClip(int clipId)
 {
     const int i = indexOfId(clipId);

@@ -6,12 +6,17 @@
 
 FrameViewCache::FrameViewCache() : m_shared(std::make_shared<Shared>()) {}
 
-void FrameViewCache::update(const Timeline &timeline)
+void FrameViewCache::update(const Timeline &timeline, const ClipItem *look, bool lookOnly)
 {
     std::map<int, Clip> clips;
     for (int i = 0; i < timeline.count(); ++i) {
         const ClipItem &c = timeline.clipAt(i);
         clips[c.id] = {c.reframe, c.renderGrade(), c.flat ? pane::Split{} : c.split, c.panes};
+    }
+    if (look) {
+        Clip c{look->reframe, look->renderGrade(), look->split, look->panes};
+        c.gradeOnly = lookOnly;
+        clips[look->id] = std::move(c);
     }
     std::lock_guard<std::mutex> lk(m_shared->mx);
     m_shared->clips = std::move(clips);
@@ -40,6 +45,8 @@ PlaybackController::ViewProvider FrameViewCache::provider() const
         const Clip &c = it->second;
         view.hasGrade = true;
         view.grade = c.grade;
+        if (c.gradeOnly)
+            return;
         const int count = c.split.count();
         const int active = shared->activePane < count ? shared->activePane.load() : 0;
         const auto track = [&c](int pane) -> const ReframeTrack & {

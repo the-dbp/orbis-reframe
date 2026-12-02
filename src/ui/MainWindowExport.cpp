@@ -4,7 +4,9 @@
 
 #include "MainWindow.h"
 
+#include <QDir>
 #include <QFileInfo>
+#include <QRegularExpression>
 #include <QMessageBox>
 #include <QMetaObject>
 #include <QPushButton>
@@ -25,6 +27,8 @@
 #include "panels/AudioPanel.h" // noiseModeName
 #include "panels/ReframePanel.h"
 #include "../core/ClipItem.h"
+#include "../core/MediaPool.h"
+#include "ClipFactsCache.h"
 #include "../core/Project.h"
 #include "../core/Timeline.h"
 #include "../render/EquirectViewportWindow.h"
@@ -34,13 +38,28 @@ void MainWindow::exportFlatVideo()
 {
     if (m_exports->exporting())
         return;
-    const int nclips = m_timeline->count();
+    // In clip mode with a clip selected, that clip: what's shown.
+    if (const MediaClip *mc = selectedSourceClip()) {
+        exportMediaClip(mc->id);
+        return;
+    }
+    m_clipExportTimeline.reset();
+    m_exportTitle = tr("Export flat video");
+    m_exportSuggestedPath = renderjobs::suggestedExportPath(m_project->filePath());
+    openExportDialog();
+}
+
+void MainWindow::openExportDialog()
+{
+    const Timeline &timeline = exportSource();
+    const bool clip = m_clipExportTimeline != nullptr;
+    const int nclips = timeline.count();
     if (nclips == 0)
         return;
     // Checked first: without a hardware encoder the export would only fail
     // once FFmpeg opens the encoder, with its own error text.
     if (!syscheck::hwEncoderAvailable()) {
-        QMessageBox box(QMessageBox::Warning, tr("Export flat video"),
+        QMessageBox box(QMessageBox::Warning, m_exportTitle,
                         syscheck::hwEncoderMissingText(), QMessageBox::Ok, this);
         // What each encoder lacks, for a bug report.
         box.setDetailedText(syscheck::hwEncoderReport());
@@ -52,14 +71,14 @@ void MainWindow::exportFlatVideo()
     // missing overlay or sound clip would be left out without a word. Either
     // way the user sorts it out first.
     recheckMissingMedia();
-    if (!checkSourcesPresent(
-            renderjobs::missingSourceLines(*m_timeline, renderjobs::MissingFor::Export,
+    if (!checkSourcesPresent(timeline, m_exportTitle,
+            renderjobs::missingSourceLines(timeline, renderjobs::MissingFor::Export,
                                             m_project->mediaPool())))
         return;
 
     // A voice mode that can't run here: the clip's sound goes out with its
     // background noise. Said first; the user may want it anyway.
-    if (const auto voiced = renderjobs::voiceModeClips(*m_timeline); !voiced.empty()) {
+    if (const auto voiced = renderjobs::voiceModeClips(timeline); !voiced.empty()) {
         std::string why;
         if (!orbiscore::voiceModesReady(&why)) {
             const QString reason = QString::fromStdString(why);
@@ -77,7 +96,7 @@ void MainWindow::exportFlatVideo()
                           "%2. Their audio will be exported without it.")
                            .arg(reason, clips.join(QStringLiteral(", ")));
             }
-            QMessageBox box(QMessageBox::Warning, tr("Export flat video"), text,
+            QMessageBox box(QMessageBox::Warning, m_exportTitle, text,
                             QMessageBox::Cancel, this);
             QPushButton *go = box.addButton(tr("Export anyway"), QMessageBox::AcceptRole);
             box.setDefaultButton(QMessageBox::Cancel);
@@ -87,8 +106,8 @@ void MainWindow::exportFlatVideo()
         }
     }
 
-    if (exportPart(*m_timeline, 0, 0).scope.rangeMs < 100) {
-        QMessageBox::warning(this, tr("Export flat video"),
+    if (exportPart(timeline, 0, 0).scope.rangeMs < 100) {
+        QMessageBox::warning(this, m_exportTitle,
                              tr("The timeline is too short to export."));
         return;
     }
@@ -97,28 +116,37 @@ void MainWindow::exportFlatVideo()
     // timeline), picked there before; the dialog shows it, and its × and
     // From / To change it while it's open.
     ExportOptionsDialog opts(currentExportPart().scope, exportFps(), m_project->output(), this);
-    connect(&opts, &ExportOptionsDialog::wholeTimelineRequested, m_timelineWidget,
-            &TimelineWidget::clearExportRange);
-    // From / To typed in: the part on the timeline, and the end changed
-    // shown in the viewport (the end's last frame for To). The whole span
-    // is the whole timeline; a part shorter than the least is ignored (the
-    // fields go back to the part as it is).
-    connect(&opts, &ExportOptionsDialog::rangeEdited, this, [this, &opts](qint64 from, qint64 to) {
-        if (to - from < TimelineWidget::kMinRangeMs) {
-            opts.setScope(currentExportPart().scope);
-            return;
-        }
-        const ExportPart was = currentExportPart();
-        if (from <= 0 && to >= was.scope.totalMs)
-            m_timelineWidget->clearExportRange();
-        else
-            m_timelineWidget->setExportRange(from, to);
-        const qint64 wasFrom = was.scope.whole ? 0 : was.fromMs;
-        emit m_timelineWidget->seekRequested(from != wasFrom ? from : std::max(from, to - 1));
-    });
-    const QMetaObject::Connection follow =
-        connect(m_timelineWidget, &TimelineWidget::exportRangeChanged, &opts,
-                [this, &opts] { opts.setScope(currentExportPart().scope); });
+    opts.setWindowTitle(m_exportTitle); // the timeline, or which clip
+    // A clip is exported whole: the part to export is picked on the
+    // timeline, which a clip isn't on.
+    QMetaObject::Connection follow;
+    if (clip) {
+        for (const char *name : {"exportWhole", "exportFrom", "exportTo"})
+            if (auto *w = opts.findChild<QWidget *>(QLatin1String(name)))
+                w->setVisible(false);
+    } else {
+        connect(&opts, &ExportOptionsDialog::wholeTimelineRequested, m_timelineWidget,
+                &TimelineWidget::clearExportRange);
+        // From / To typed in: the part on the timeline, and the end changed
+        // shown in the viewport (the end's last frame for To). The whole span
+        // is the whole timeline; a part shorter than the least is ignored (the
+        // fields go back to the part as it is).
+        connect(&opts, &ExportOptionsDialog::rangeEdited, this, [this, &opts](qint64 from, qint64 to) {
+            if (to - from < TimelineWidget::kMinRangeMs) {
+                opts.setScope(currentExportPart().scope);
+                return;
+            }
+            const ExportPart was = currentExportPart();
+            if (from <= 0 && to >= was.scope.totalMs)
+                m_timelineWidget->clearExportRange();
+            else
+                m_timelineWidget->setExportRange(from, to);
+            const qint64 wasFrom = was.scope.whole ? 0 : was.fromMs;
+            emit m_timelineWidget->seekRequested(from != wasFrom ? from : std::max(from, to - 1));
+        });
+        follow = connect(m_timelineWidget, &TimelineWidget::exportRangeChanged, &opts,
+                         [this, &opts] { opts.setScope(currentExportPart().scope); });
+    }
     const int answer = opts.exec();
     disconnect(follow);
     if (answer != QDialog::Accepted)
@@ -141,38 +169,38 @@ void MainWindow::exportFlatVideo()
     };
     QVector<Shown> shown;
     for (int i = part.first; i <= part.last; ++i) {
-        const ClipItem &c = m_timeline->clipAt(i);
+        const ClipItem &c = timeline.clipAt(i);
         qint64 from = c.trimInMs, to = c.trimOutMs;
-        m_timeline->shownSourceRange(c.id, from, to);
+        timeline.shownSourceRange(c.id, from, to);
         shown.push_back({&c, from, to});
     }
     if (!part.scope.whole) {
         // The transition at a cut, if it plays footage past the trims and
         // reaches into [fromMs, toMs).
         const auto reaching = [&](int leftIndex) -> const Transition * {
-            const Transition *t = m_timeline->transitionAfter(m_timeline->clipAt(leftIndex).id);
+            const Transition *t = timeline.transitionAfter(timeline.clipAt(leftIndex).id);
             if (!t || !t->usesHandles())
                 return nullptr;
-            const Timeline::TransitionSpan sp = m_timeline->transitionSpan(*t);
+            const Timeline::TransitionSpan sp = timeline.transitionSpan(*t);
             return sp.plays() && sp.endMs() > part.fromMs && sp.startMs() < part.toMs ? t
                                                                                       : nullptr;
         };
         if (part.first > 0 && reaching(part.first - 1)) {
-            const ClipItem &c = m_timeline->clipAt(part.first - 1);
+            const ClipItem &c = timeline.clipAt(part.first - 1);
             qint64 from = c.trimInMs, to = c.trimOutMs;
-            m_timeline->shownSourceRange(c.id, from, to);
+            timeline.shownSourceRange(c.id, from, to);
             shown.push_back({&c, c.trimOutMs, to}); // its tail, past the out-point
         }
         if (part.last + 1 < nclips && reaching(part.last)) {
-            const ClipItem &c = m_timeline->clipAt(part.last + 1);
+            const ClipItem &c = timeline.clipAt(part.last + 1);
             qint64 from = c.trimInMs, to = c.trimOutMs;
-            m_timeline->shownSourceRange(c.id, from, to);
+            timeline.shownSourceRange(c.id, from, to);
             shown.push_back({&c, from, c.trimInMs}); // its head, before the in-point
         }
     }
     for (const Shown &sh : shown)
         if (const QString why = m_privacy.blocker(*sh.clip, sh.fromMs, sh.toMs); !why.isEmpty()) {
-            QMessageBox::warning(this, tr("Export flat video"), why);
+            QMessageBox::warning(this, m_exportTitle, why);
             return;
         }
     {
@@ -181,12 +209,12 @@ void MainWindow::exportFlatVideo()
             if (const QString w = m_privacy.staleness(*sh.clip, sh.fromMs, sh.toMs, true);
                 !w.isEmpty())
                 stale << w;
-        if (!confirmStalePrivacy(tr("Export flat video"), stale))
+        if (!confirmStalePrivacy(m_exportTitle, stale))
             return;
     }
 
-    const QString path = askOutputPath(tr("Export flat video"),
-                                       renderjobs::suggestedExportPath(m_project->filePath()),
+    const QString path = askOutputPath(m_exportTitle,
+                                       m_exportSuggestedPath,
                                        tr("MP4 video (*.mp4)"), QStringLiteral("mp4"));
     if (path.isEmpty())
         return;
@@ -205,10 +233,10 @@ void MainWindow::exportFlatVideo()
     // Per clip: the reframe track and the built stabilizer; the export samples
     // both per decoded frame at its own source time.
     for (int i = 0; i < nclips; ++i)
-        req.clips.push_back(exportJobFor(m_timeline->clipAt(i)));
-    req.mix = renderjobs::mixClips(*m_timeline); // the audio tracks
+        req.clips.push_back(renderjobs::clipJob(timeline.clipAt(i), timeline, m_privacy, tracks()));
+    req.mix = renderjobs::mixClips(timeline); // the audio tracks
     // The overlay tracks, over the flat main clips.
-    req.insets = renderjobs::insetJobs(*m_timeline, req.outWidth, req.outHeight, m_privacy,
+    req.insets = renderjobs::insetJobs(timeline, req.outWidth, req.outHeight, m_privacy,
                                        fieldSources(true));
 
     // The export opens its own NativeStitchSource (on the shared decode
@@ -227,11 +255,18 @@ double MainWindow::exportFps() const
     // Settings), or clip 0's when it's "match first clip". Each clip is
     // conformed to it -- frames dropped or repeated by source time, at the
     // clip's speed (ReframeExportController).
-    return m_project->output().effectiveFps(m_timeline->clipAt(0).fps);
+    return m_project->output().effectiveFps(exportSource().clipAt(0).fps);
+}
+
+const Timeline &MainWindow::exportSource() const
+{
+    return m_clipExportTimeline ? *m_clipExportTimeline : *m_timeline;
 }
 
 MainWindow::ExportPart MainWindow::currentExportPart() const
 {
+    if (m_clipExportTimeline) // a clip: all of it
+        return exportPart(*m_clipExportTimeline, 0, 0);
     return m_timelineWidget->hasExportRange()
                ? exportPart(*m_timeline, m_timelineWidget->exportRangeFromMs(),
                             m_timelineWidget->exportRangeToMs())
@@ -296,20 +331,63 @@ ReframeExportController::ClipJob MainWindow::exportJobFor(const ClipItem &c) con
     return renderjobs::clipJob(c, *m_timeline, m_privacy, tracks());
 }
 
-bool MainWindow::checkSourcesPresent(const QStringList &missing)
+bool MainWindow::checkSourcesPresent(const Timeline &timeline, const QString &title,
+                                     const QStringList &missing)
 {
     if (missing.isEmpty())
         return true;
     renderjobs::showMissingMedia(
-        this, tr("Export flat video"),
-        tr("The timeline can't be exported: these source files are missing."), missing,
-        renderjobs::missingMediaAdvice(*m_timeline, renderjobs::MissingFor::Export));
+        this, title, tr("It can't be exported: these source files are missing."), missing,
+        renderjobs::missingMediaAdvice(timeline, renderjobs::MissingFor::Export));
     return false;
+}
+
+void MainWindow::exportMediaClip(int clipId)
+{
+    if (m_exports->exporting())
+        return;
+    const MediaClip *mc = m_project->mediaPool()->clip(clipId);
+    const MediaItem *m = mc ? m_project->mediaPool()->item(mc->clip.sourcePath) : nullptr;
+    if (!m)
+        return;
+    // A one-clip timeline through the export: the clip comes out as the same
+    // clip on the timeline would. Its file's stitch settings and measurements
+    // are the main timeline's for it when it's there (newClip), as the
+    // preview has them.
+    auto tl = std::make_unique<Timeline>();
+    const ClipFileFacts facts = m_clipFacts->factsNow(m->path);
+    const ClipItem base = m_timeline->newClip(m_timeline->count(), m->path, m->durationMs, m->fps,
+                                              m->width, m->height, false, facts.lensGuards);
+    const int id = tl->appendClip(m->path, m->durationMs, m->fps, m->width, m->height,
+                                  audioStreamCount(m->path), false, facts.lensGuards);
+    tl->setSourceStitch(m->path, base.lensGuard, base.stitchMethod, base.lensCalibration);
+    tl->setSourceSeamColourBlend(m->path, base.seamColourBlend);
+    tl->setSourceSeamFlow(m->path, base.seamFlow);
+    if (const double sync = m_timeline->sourceSyncAdjust(m->path); !std::isnan(sync))
+        tl->setSourceSyncAdjust(m->path, sync);
+    orbiscore::SeamCorrection seam;
+    if (m_timeline->sourceSeamCorrection(m->path, int(base.lensGuard), seam))
+        tl->setSourceSeamCorrection(m->path, seam, int(base.lensGuard));
+    orbiscore::LensColour colour;
+    if (m_timeline->sourceLensColour(m->path, int(base.lensGuard), colour))
+        tl->setSourceLensColour(m->path, colour, int(base.lensGuard));
+    tl->applyClipEdits(id, mc->clip);
+    // Named after the clip, beside the timeline's exports.
+    const QFileInfo suggested(renderjobs::suggestedExportPath(m_project->filePath()));
+    QString name = mc->name;
+    name.replace(QRegularExpression(QStringLiteral("[/\\\\:*?\"<>|]")), QStringLiteral("_"));
+    const QString path = suggested.dir().filePath(name + QStringLiteral(".mp4"));
+    m_clipExportTimeline = std::move(tl);
+    m_exportTitle = tr("Export clip \u201c%1\u201d").arg(mc->name);
+    m_exportSuggestedPath = path;
+    openExportDialog();
 }
 
 void MainWindow::updateExportEnabled()
 {
-    m_exportAction->setEnabled(!m_exports->exporting() && m_timeline->count() > 0 && m_fps > 0.0);
+    // A clip selected in clip mode exports on its own, without the timeline.
+    m_exportAction->setEnabled(!m_exports->exporting() &&
+                               ((m_timeline->count() > 0 && m_fps > 0.0) || selectedSourceClip()));
 }
 
 void MainWindow::updateScreenshotEnabled()

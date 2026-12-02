@@ -2109,6 +2109,210 @@ void testMarksJson()
 // A media pool file's highlight marks (set in the Media tab's preview):
 // edited as a clip's are, over the whole file; saved in the project as
 // version 22, undone without touching the timeline, carried by a relink.
+// A 360 video's own stabilization and colour (MediaItem::settings): set in
+// the preview, saved with the media list, undone like a mark; a flat video
+// takes none, and a project without them keeps the version before.
+void testMediaSettings()
+{
+    QTemporaryDir tmp;
+    CHECK(tmp.isValid());
+    const QString a = tmp.path() + "/a.insv";
+    const QString moved = tmp.path() + "/moved.insv";
+    const QString v = tmp.path() + "/phone.mp4";
+    for (const QString &f : {a, moved, v})
+        writeFile(f);
+    const QString file = tmp.path() + "/settings.orp";
+    auto document = [&file] {
+        QFile f(file);
+        return f.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(f.readAll()).object()
+                                           : QJsonObject();
+    };
+
+    Project p;
+    MediaPool *pool = p.mediaPool();
+    CHECK(pool->add({a, MediaItem::Kind::Clip360, 10000, 3840, 1920, 30.0}));
+    CHECK(pool->add({v, MediaItem::Kind::Video, 5000, 1920, 1080, 30.0}));
+    CHECK(!pool->item(a)->settings); // none until set
+
+    QString err;
+    CHECK(p.save(file, &err));
+    CHECK(document().value("version").toInt() < Project::kMediaSettingsFormatVersion);
+
+    MediaItem::Settings s;
+    s.stabilization = orbiscore::StabConfig::preset(orbiscore::StabMode::HorizonLock);
+    s.color.exposureEv = 0.5f;
+    s.color.saturation = 1e6f; // clamped as a clip's
+    pool->setSettings(a, s);
+    pool->setSettings(v, s); // a flat video: refused
+    CHECK(pool->item(a)->settings);
+    CHECK(pool->item(a)->settings->stabilization.mode == orbiscore::StabMode::HorizonLock);
+    CHECK(pool->item(a)->settings->color.exposureEv == 0.5f);
+    ColorGrade clamped = s.color;
+    clamped.clamp();
+    CHECK(pool->item(a)->settings->color == clamped);
+    CHECK(!pool->item(v)->settings);
+
+    CHECK(p.save(file, &err));
+    CHECK(document().value("version").toInt() == Project::kMediaSettingsFormatVersion);
+    const QJsonArray media = document().value("media").toArray();
+    CHECK(media.at(0).toObject().contains("stabilization"));
+    CHECK(media.at(0).toObject().contains("color"));
+    CHECK(!media.at(1).toObject().contains("stabilization"));
+
+    Project q;
+    CHECK(q.load(file, &err));
+    MediaPool *qpool = q.mediaPool();
+    CHECK(qpool->item(a)->settings == pool->item(a)->settings);
+    CHECK(!qpool->item(v)->settings);
+    CHECK(!q.modified());
+
+    // An edit is one undo step of the pool alone.
+    MediaItem::Settings t = *qpool->item(a)->settings;
+    t.stabilization = orbiscore::StabConfig{};
+    qpool->setSettings(a, t);
+    CHECK(q.canUndo());
+    q.undo();
+    CHECK(q.lastStepOnlyMedia());
+    CHECK(qpool->item(a)->settings->stabilization.mode == orbiscore::StabMode::HorizonLock);
+
+    // A relink carries them.
+    MediaItem to{moved, MediaItem::Kind::Clip360, 10000, 3840, 1920, 30.0};
+    CHECK(q.relinkMedia(a, to) >= 0);
+    CHECK(qpool->item(moved) && qpool->item(moved)->settings == pool->item(a)->settings);
+}
+
+// Clips cut from a 360 video (MediaClip): made, renamed, copied and deleted
+// in the pool, saved in the video's media entry with their ids, names and
+// edits, undone as steps of the pool alone, carried by a relink and gone
+// with their file.
+void testMediaClips()
+{
+    QTemporaryDir tmp;
+    CHECK(tmp.isValid());
+    const QString a = tmp.path() + "/a.insv";
+    const QString moved = tmp.path() + "/moved.insv";
+    const QString v = tmp.path() + "/phone.mp4";
+    for (const QString &f : {a, moved, v})
+        writeFile(f);
+    const QString file = tmp.path() + "/clips.orp";
+    auto document = [&file] {
+        QFile f(file);
+        return f.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(f.readAll()).object()
+                                           : QJsonObject();
+    };
+
+    Project p;
+    MediaPool *pool = p.mediaPool();
+    CHECK(pool->add({a, MediaItem::Kind::Clip360, 60000, 3840, 1920, 30.0}));
+    CHECK(pool->add({v, MediaItem::Kind::Video, 5000, 1920, 1080, 30.0}));
+    CHECK(pool->addClip(v, ClipItem{}) == 0); // a flat video takes none
+    CHECK(pool->addClip(tmp.path() + "/none.insv", ClipItem{}) == 0);
+
+    ClipItem e;
+    e.trimInMs = 5000;
+    e.trimOutMs = 99999; // past the end: clamped
+    e.stabilization = orbiscore::StabConfig::preset(orbiscore::StabMode::HorizonLock);
+    e.color.exposureEv = 0.25f;
+    ReframePose pose;
+    pose.yaw = 0.5f;
+    e.upsertReframeKey(6000, pose);
+    e.marks = {7000};
+    const int one = pool->addClip(a, e);
+    CHECK(one > 0);
+    CHECK(pool->clip(one)->name == "video 1");
+    CHECK(pool->clip(one)->clip.trimOutMs == 60000);
+    CHECK(pool->clip(one)->clip.sourcePath == a && pool->clip(one)->clip.fps == 30.0);
+    ClipItem f;
+    f.trimInMs = 1000;
+    f.trimOutMs = 3000;
+    const int two = pool->addClip(a, f);
+    CHECK(pool->clip(two)->name == "video 2");
+    CHECK(pool->clipCount(a) == 2);
+    CHECK(pool->clipsOf(a).first().id == two); // by their in
+    pool->renameClip(two, "  wave  ");
+    CHECK(pool->clip(two)->name == "wave");
+    const int copy = pool->duplicateClip(one);
+    CHECK(copy > 0 && pool->clip(copy)->name == "video 1 copy");
+    CHECK(pool->clip(copy)->clip.reframe.count() == 1);
+    pool->removeClip(copy);
+    CHECK(!pool->clip(copy) && pool->clips().size() == 2);
+    CHECK(media::nextClipName(pool->clips()) == "video 2"); // "wave" isn't one
+    // An edit keeps the in and out inside the file and apart.
+    ClipItem g = pool->clip(two)->clip;
+    g.trimInMs = 2990;
+    g.trimOutMs = 2995;
+    pool->setClip(two, g);
+    CHECK(pool->clip(two)->clip.trimOutMs - pool->clip(two)->clip.trimInMs >=
+          ClipItem::kMinTrimMs);
+
+    QString err;
+    CHECK(p.save(file, &err));
+    CHECK(document().value("version").toInt() == Project::kMediaSettingsFormatVersion);
+    const QJsonArray clips =
+        document().value("media").toArray().at(0).toObject().value("clips").toArray();
+    CHECK(clips.size() == 2);
+    CHECK(clips.at(0).toObject().value("name").toString() == "video 1");
+    CHECK(clips.at(0).toObject().value("trimInMs").toInt() == 5000);
+    CHECK(!document().value("media").toArray().at(1).toObject().contains("clips"));
+
+    Project q;
+    CHECK(q.load(file, &err));
+    MediaPool *qpool = q.mediaPool();
+    CHECK(qpool->clips().size() == 2);
+    const MediaClip *l = qpool->clip(one);
+    CHECK(l && l->name == "video 1" && l->clip.sourcePath == a);
+    CHECK(l->clip.trimInMs == 5000 && l->clip.trimOutMs == 60000);
+    CHECK(l->clip.stabilization.mode == orbiscore::StabMode::HorizonLock);
+    CHECK(l->clip.color.exposureEv == 0.25f);
+    CHECK(l->clip.reframe.count() == 1 && l->clip.reframe.keys()[0].timeMs == 6000);
+    CHECK(std::abs(l->clip.reframe.keys()[0].pose.yaw - 0.5f) < 1e-6f);
+    CHECK(l->clip.marks == QList<qint64>{7000});
+    CHECK(qpool->clip(two)->name == "wave");
+    CHECK(!q.modified());
+    // A new clip takes the next id, past those loaded.
+    const int three = qpool->addClip(a, ClipItem{});
+    CHECK(three > std::max(one, two));
+    CHECK(q.canUndo());
+    q.undo();
+    CHECK(q.lastStepOnlyMedia() && !qpool->clip(three) && qpool->clips().size() == 2);
+
+    // A relink carries them; removing the file takes them with it.
+    MediaItem to{moved, MediaItem::Kind::Clip360, 60000, 3840, 1920, 30.0};
+    CHECK(q.relinkMedia(a, to) >= 0);
+    CHECK(qpool->clipCount(moved) == 2 && qpool->clipCount(a) == 0);
+    CHECK(qpool->clip(one)->clip.sourcePath == moved);
+    qpool->remove({moved});
+    CHECK(qpool->clips().isEmpty());
+}
+
+// A clip's edits onto a timeline clip (Timeline::applyClipEdits): what a
+// clip put on the timeline, or exported on its own, starts with.
+void testApplyClipEdits()
+{
+    Timeline t;
+    const int id = t.appendClip("/x/a.insv", 60000, 30.0, 3840, 1920);
+    ClipItem e;
+    e.sourcePath = "/x/a.insv";
+    e.trimInMs = 5000;
+    e.trimOutMs = 9000;
+    e.stabilization = orbiscore::StabConfig::preset(orbiscore::StabMode::HorizonLock);
+    e.color.saturation = 1.5f;
+    ReframePose pose;
+    pose.pitch = 0.25f;
+    e.upsertReframeKey(6000, pose);
+    e.upsertReframeKey(8000, pose);
+    e.reframe.setEase(6000, 0, keytrack::Ease::Out);
+    e.marks = {7000};
+    t.applyClipEdits(id, e);
+    const ClipItem &c = *t.clipById(id);
+    CHECK(c.trimInMs == 5000 && c.trimOutMs == 9000);
+    CHECK(c.stabilization.mode == orbiscore::StabMode::HorizonLock);
+    CHECK(c.color.saturation == 1.5f);
+    CHECK(c.reframe.count() == 2 && c.reframe.keys()[0].ease == keytrack::Ease::Out);
+    CHECK(c.marks == QList<qint64>{7000});
+    CHECK(c.sourcePath == "/x/a.insv" && c.sourceDurationMs == 60000);
+}
+
 void testMediaMarks()
 {
     QTemporaryDir tmp;
@@ -3750,6 +3954,9 @@ int main(int argc, char **argv)
     testClipStitchJson();
     testMarksJson();
     testMediaMarks();
+    testMediaSettings();
+    testMediaClips();
+    testApplyClipEdits();
     testLensCalibrationJson();
     testLensCalibrationStore();
     testPlateScansInUse();

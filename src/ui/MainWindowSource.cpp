@@ -14,10 +14,12 @@
 
 #include "AudioPlayer.h"
 #include "ClipFactsCache.h"
+#include "ClipModeWidget.h"
 #include "InsetFeed.h"
 #include "MediaPoolPanel.h"
 #include "PlaybackController.h"
 #include "PlayerBar.h"
+#include "StabilizerCache.h"
 #include "RenderJobs.h"
 #include "TimelineWidget.h"
 #include "panels/MediaInfoPanel.h"
@@ -69,6 +71,7 @@ bool MainWindow::showSource(const QString &path)
     std::vector<InsetFeed::Clip> insets;
     QList<qint64> marks;
     std::optional<ClipItem> clip;
+    std::optional<ClipItem> videoClip; // without its own settings: clip mode's
     switch (m->kind) {
     case MediaItem::Kind::Clip360: {
         // Stitched as it would be if it went on at the end of the timeline:
@@ -77,11 +80,17 @@ bool MainWindow::showSource(const QString &path)
         // aren't in yet, as the timeline reads them when a file goes on.
         const ClipFileFacts facts = m_clipFacts->factsNow(path);
         const stitch::LensGuardProfiles &guards = facts.lensGuards;
-        // Its stabilization too: the nearest 360 clip's, as it would be
-        // there (Off with none).
+        // Its stabilization too, until it has its own: the nearest 360
+        // clip's, as it would be there (Off with none).
         ClipItem c = m_timeline->newClip(m_timeline->count(), path, m->durationMs, m->fps,
                                          m->width, m->height, false, guards);
         c.id = PlaybackController::kSourceClipId;
+        videoClip = c;
+        // The file's own settings once it has them.
+        if (m->settings) {
+            c.stabilization = m->settings->stabilization;
+            c.color = m->settings->color;
+        }
         clip = c;
         seg.lensGuard = c.lensGuard;
         seg.stitchMethod = c.stitchMethod;
@@ -115,7 +124,16 @@ bool MainWindow::showSource(const QString &path)
     m_sourceMarks = marks;
     m_sourcePositionMs = 0;
     m_sourceClip = clip;
+    m_sourceVideoClip = videoClip;
+    m_sourceClipSel = 0;
+    if (m_sourceClip)
+        m_captureTimingOn[m_sourceClip->id] = StabilizerCache::captureTimingOn(*m_sourceClip);
     ensureStabilizers(); // before its first frame is shown
+    updateFrameViews();
+    if (m_sourceClip)
+        applyColorGrade(*m_sourceClip);
+    syncColourPanel(ColorGrade{});
+    syncStabilizationPanel();
     QMetaObject::invokeMethod(m_controller, [ctrl = m_controller, seg, insets] {
         ctrl->showSource(seg, insets);
     });
@@ -127,6 +145,15 @@ bool MainWindow::showSource(const QString &path)
     m_mediaPanel->setPreview(path, false);
     showMediaInfo(path, true);
     updateScreenshotEnabled();
+    // A 360 video: clip mode in the timeline's place.
+    m_timelineWidget->setVisible(!inClipMode());
+    m_clipModeWidget->setVisible(inClipMode());
+    if (inClipMode()) {
+        m_clipModeWidget->setVideo(QFileInfo(path).fileName(), m->durationMs, seg.fps);
+        refreshClipMode();
+    } else {
+        m_mediaPanel->setPreviewClip(0);
+    }
     return true;
 }
 
@@ -137,8 +164,15 @@ void MainWindow::leaveSource()
     m_sourcePath.clear();
     m_sourceMarks.clear();
     m_sourceClip.reset();
+    m_sourceVideoClip.reset();
+    m_sourceClipSel = 0;
+    m_clipModeWidget->hide();
+    m_timelineWidget->show();
+    m_mediaPanel->setPreviewClip(0);
+    updateExportEnabled();
     publishStabilizer();
     updateReadProgress();
+    updateFrameViews();
     QMetaObject::invokeMethod(m_controller, &PlaybackController::showTimeline);
     m_audioPlayer->showTimeline();
     // The view the timeline was left with; its frames bring their own
@@ -153,6 +187,8 @@ void MainWindow::leaveSource()
         syncMediaInfoPanel(*c);
     else
         m_mediaInfoPanel->setNoClip();
+    syncColourPanel(ColorGrade{});
+    syncStabilizationPanel();
     updateScreenshotEnabled();
     // Space in the Media list previews its file: back on the timeline, it
     // plays the timeline.
@@ -162,13 +198,15 @@ void MainWindow::leaveSource()
 
 void MainWindow::seekSource(qint64 sourceMs, bool pause)
 {
-    sourceMs = std::clamp<qint64>(sourceMs, 0, m_sourceDurationMs);
+    sourceMs = clampToSourceClip(sourceMs); // inside the selected clip
     if (pause && m_playing)
         QMetaObject::invokeMethod(m_controller, "pause", Qt::QueuedConnection);
     QMetaObject::invokeMethod(m_controller, "seekSource", Qt::QueuedConnection,
                               Q_ARG(qint64, sourceMs));
     m_sourcePositionMs = sourceMs;
-    m_playerBar->setPosition(sourceMs);
+    m_playerBar->setPosition(sourceMs - sourceBarOffset());
+    if (inClipMode())
+        m_clipModeWidget->setPosition(sourceMs);
 }
 
 bool MainWindow::stepSource(SourceStep step, int direction)
@@ -188,8 +226,11 @@ bool MainWindow::stepSource(SourceStep step, int direction)
     case SourceStep::Second:
         seekSource(at + direction * 1000, false);
         break;
-    case SourceStep::Edge:
-        seekSource(direction < 0 ? 0 : m_sourceDurationMs, false);
+    case SourceStep::Edge: // the selected clip's in and out
+        if (const MediaClip *mc = selectedSourceClip())
+            seekSource(direction < 0 ? mc->clip.trimInMs : mc->clip.trimOutMs, false);
+        else
+            seekSource(direction < 0 ? 0 : m_sourceDurationMs, false);
         break;
     case SourceStep::Mark: {
         // A mark within a frame of the playhead is the one it's on.
@@ -221,6 +262,21 @@ void MainWindow::showSourceMarks()
         m_playerBar->setMarks({}, 0);
         return;
     }
+    // A clip selected: its own marks, on its own time.
+    if (const MediaClip *mc = selectedSourceClip()) {
+        const ClipItem &c = mc->clip;
+        QList<highlight::Mark> shown;
+        for (highlight::Mark mark : c.shownMarks(m_sourceMarks))
+            if (mark.sourceMs >= c.trimInMs && mark.sourceMs <= c.trimOutMs) {
+                mark.sourceMs -= c.trimInMs;
+                shown << mark;
+            }
+        int hidden = 0;
+        for (const qint64 t : std::as_const(m_sourceMarks))
+            hidden += c.hiddenMarks.contains(t) && t >= c.trimInMs && t <= c.trimOutMs;
+        m_playerBar->setMarks(shown, hidden);
+        return;
+    }
     int hidden = 0;
     for (const qint64 t : std::as_const(m_sourceMarks))
         hidden += m->hiddenMarks.contains(t);
@@ -233,11 +289,55 @@ void MainWindow::undoRedoKeepingSource(const std::function<void()> &step)
     const qint64 at = m_sourcePositionMs;
     const bool playing = m_playing;
     const view::Pose pose = m_viewport->Pose();
+    const int clip = m_sourceClipSel;
     step(); // rebuilds the project: the timeline is shown again
     if (path.isEmpty() || !m_project->lastStepOnlyMedia() || !showSource(path))
         return;
+    selectSourceClip(clip, true); // if it's still there
     m_viewport->SetPose(pose);
     seekSource(at, false);
     if (playing)
         QMetaObject::invokeMethod(m_controller, "play", Qt::QueuedConnection);
+}
+
+const ClipItem *MainWindow::settingsClip() const
+{
+    if (editingSourceSettings())
+        return &*m_sourceClip;
+    return m_timeline->clipById(editClipId());
+}
+
+void MainWindow::setSourceStabilization(const orbiscore::StabConfig &stab)
+{
+    if (!editingSourceSettings())
+        return;
+    if (selectedSourceClip()) // the clip's, else the video's
+        editSourceClip([&stab](ClipItem &c) { c.stabilization = stab; });
+    else
+        m_project->mediaPool()->setSettings(m_sourcePath, {stab, m_sourceClip->color});
+}
+
+void MainWindow::setSourceGrade(const ColorGrade &grade)
+{
+    if (!editingSourceSettings())
+        return;
+    if (selectedSourceClip())
+        editSourceClip([&grade](ClipItem &c) { c.setColorGrade(grade); });
+    else
+        m_project->mediaPool()->setSettings(m_sourcePath, {m_sourceClip->stabilization, grade});
+}
+
+void MainWindow::sourceSettingsChanged()
+{
+    // The video's settings or its clips: what's shown, again.
+    rebuildSourceClip();
+    showSourceMarks();
+}
+
+void MainWindow::updateFrameViews()
+{
+    // A clip selected in clip mode plays its keyframes; the video, or a
+    // file without clips, only its grade (the view is the user's).
+    m_frameViews.update(*m_timeline, editingSourceSettings() ? &*m_sourceClip : nullptr,
+                        !selectedSourceClip());
 }

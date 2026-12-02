@@ -957,6 +957,154 @@ TrackClip videoClipFromJson(const json &j, const QDir *projectDir, int version)
     return c;
 }
 
+// A clip's split screen ("split": {"layout", "gap", "gapColor", "panes":
+// [reframe, ...]}): absent (null) when it has neither a split nor a pane key.
+json splitToJson(const ClipItem &c)
+{
+    const bool paneKeys = std::any_of(c.panes.begin(), c.panes.end(),
+                                      [](const ReframeTrack &t) { return !t.isEmpty(); });
+    if (!c.split.isSplit() && !paneKeys)
+        return nullptr;
+    json jp = json::array();
+    for (const ReframeTrack &t : c.panes)
+        jp.push_back(reframeToJson(t));
+    return json{{"layout", pane::layoutName(c.split.layout)},
+                {"gap", c.split.gap},
+                {"gapColor", colorToJson(c.split.gapRgb)},
+                {"panes", std::move(jp)}};
+}
+
+// splitToJson's, read back: the split, and each pane's keys -- relative to
+// its own aspect in an output of `outWidth` x `outHeight`.
+void splitFromJson(const json &js, int version, int outWidth, int outHeight, pane::Split &split,
+                   std::array<std::vector<ReframeKey>, pane::kMaxPanes - 1> &paneKeys)
+{
+    if (!js.is_object())
+        return;
+    split.layout = pane::layoutFromName(js.value("layout", std::string()).c_str());
+    split.gap = js.value("gap", split.gap);
+    split.gapRgb = colorFromJson(js, "gapColor", split.gapRgb);
+    const double outAspect = double(outWidth) / double(std::max(1, outHeight));
+    const std::vector<pane::Rect> rects = pane::rects(split, outWidth, outHeight);
+    if (js.contains("panes") && js.at("panes").is_array())
+        for (size_t i = 0; i < js.at("panes").size() && i < paneKeys.size(); ++i)
+            paneKeys[i] = reframeKeysFromJson(js.at("panes")[i], version,
+                                              i + 1 < rects.size() ? rects[i + 1].aspect()
+                                                                   : outAspect);
+}
+
+// A clip's privacy blur ("privacy": {"plates", "scan", "removed",
+// "added"}): absent (null) when it has none.
+json privacyToJson(const ClipItem &c)
+{
+    if (!c.blurPlates && c.plateScan.isEmpty() && c.blurRemovals.empty() &&
+        c.blurAdditions.empty())
+        return nullptr;
+    json jp = json::object();
+    if (c.blurPlates)
+        jp["plates"] = true;
+    if (!c.plateScan.isEmpty())
+        jp["scan"] = c.plateScan.toStdString();
+    if (!c.blurRemovals.empty())
+        jp["removed"] = blurRemovalsToJson(c.blurRemovals);
+    if (!c.blurAdditions.empty())
+        jp["added"] = blurAdditionsToJson(c.blurAdditions);
+    return jp;
+}
+
+void privacyFromJson(const json &jp, ClipItem &c)
+{
+    if (!jp.is_object())
+        return;
+    c.blurPlates = jp.value("plates", false);
+    c.plateScan = QString::fromStdString(jp.value("scan", std::string()));
+    if (jp.contains("removed"))
+        c.blurRemovals = blurRemovalsFromJson(jp.at("removed"));
+    if (jp.contains("added"))
+        c.blurAdditions = blurAdditionsFromJson(jp.at("added"));
+}
+
+ReframeTrack reframeTrackOf(const std::vector<ReframeKey> &keys)
+{
+    ReframeTrack t;
+    for (const ReframeKey &k : keys)
+        t.setKey(k.timeMs, k.pose, k.ease, 0);
+    return t;
+}
+
+// A clip cut from a video (MediaClip), in its video's "clips": its id and
+// name and its edits as a timeline clip's are saved, without what its file
+// has (the source, its facts, the stitch settings and measurements).
+json mediaClipToJson(const MediaClip &mc, const QDir *projectDir)
+{
+    const ClipItem &c = mc.clip;
+    json j{
+        {"id", mc.id},
+        {"name", mc.name.toStdString()},
+        {"trimInMs", static_cast<qint64>(c.trimInMs)},
+        {"trimOutMs", static_cast<qint64>(c.trimOutMs)},
+        {"reframe", reframeToJson(c.reframe)},
+        {"color", colorGradeToJson(c.color, projectDir)},
+        {"stabilization", stabilizationToJson(c.stabilization)},
+    };
+    if (c.speed != 1.0)
+        j["speed"] = c.speed;
+    if (!c.effects.isEmpty())
+        j["effects"] = effectsToJson(c.effects, projectDir);
+    if (json split = splitToJson(c); !split.is_null())
+        j["split"] = std::move(split);
+    if (json privacy = privacyToJson(c); !privacy.is_null())
+        j["privacy"] = std::move(privacy);
+    if (!c.marks.isEmpty())
+        j["marks"] = marksToJson(c.marks);
+    if (!c.hiddenMarks.isEmpty())
+        j["hiddenMarks"] = marksToJson(c.hiddenMarks);
+    return j;
+}
+
+// mediaClipToJson's, read back as a clip of `m` (MediaPool::setItems fits
+// it to the file). Keys are relative to the output's aspect, as a timeline
+// clip's.
+MediaClip mediaClipFromJson(const json &j, const MediaItem &m, const QDir *projectDir, int version,
+                            const OutputSettings &output)
+{
+    MediaClip mc;
+    mc.id = j.value("id", 0);
+    mc.name = QString::fromStdString(j.value("name", std::string()));
+    ClipItem &c = mc.clip;
+    c.sourcePath = m.path;
+    c.sourceDurationMs = m.durationMs;
+    c.fps = m.fps;
+    c.sourceWidth = m.width;
+    c.sourceHeight = m.height;
+    c.trimInMs = j.value("trimInMs", qint64(0));
+    c.trimOutMs = j.value("trimOutMs", m.durationMs);
+    const double outAspect = double(output.width) / double(std::max(1, output.height));
+    if (j.contains("reframe"))
+        c.reframe = reframeTrackOf(reframeKeysFromJson(j.at("reframe"), version, outAspect));
+    if (j.contains("color"))
+        c.color = colorGradeFromJson(j.at("color"), projectDir);
+    c.color.clamp();
+    if (j.contains("stabilization"))
+        c.stabilization = stabilizationFromJson(j.at("stabilization"));
+    c.speed = j.value("speed", 1.0);
+    if (j.contains("effects"))
+        c.effects = effectsFromJson(j.at("effects"), projectDir);
+    if (j.contains("split")) {
+        std::array<std::vector<ReframeKey>, pane::kMaxPanes - 1> paneKeys;
+        splitFromJson(j.at("split"), version, output.width, output.height, c.split, paneKeys);
+        for (size_t i = 0; i < paneKeys.size(); ++i)
+            c.panes[i] = reframeTrackOf(paneKeys[i]);
+    }
+    if (j.contains("privacy"))
+        privacyFromJson(j.at("privacy"), c);
+    if (j.contains("marks"))
+        c.marks = marksFromJson(j.at("marks"));
+    if (j.contains("hiddenMarks"))
+        c.hiddenMarks = marksFromJson(j.at("hiddenMarks"));
+    return mc;
+}
+
 const char *mediaKindName(MediaItem::Kind kind)
 {
     switch (kind) {
@@ -1580,14 +1728,8 @@ QByteArray Project::buildDocument(const QDir *projectDir) const
         };
         anyViewShape = anyViewShape || hasViewShape(c.reframe) ||
                    std::any_of(c.panes.begin(), c.panes.end(), hasViewShape);
-        if (c.split.isSplit() || paneKeys) {
-            json jp = json::array();
-            for (const ReframeTrack &t : c.panes)
-                jp.push_back(reframeToJson(t));
-            clips.back()["split"] = json{{"layout", pane::layoutName(c.split.layout)},
-                                         {"gap", c.split.gap},
-                                         {"gapColor", colorToJson(c.split.gapRgb)},
-                                         {"panes", std::move(jp)}};
+        if (json split = splitToJson(c); !split.is_null()) {
+            clips.back()["split"] = std::move(split);
             anySplit = anySplit || c.split.isSplit();
         }
         anyLut = anyLut || !c.color.lut.isEmpty();
@@ -1598,18 +1740,8 @@ QByteArray Project::buildDocument(const QDir *projectDir) const
         else if (c.lensGuard != firstStitched->lensGuard ||
                  c.stitchMethod != firstStitched->stitchMethod)
             mixedStitch = true;
-        if (c.blurPlates || !c.plateScan.isEmpty() || !c.blurRemovals.empty() ||
-            !c.blurAdditions.empty()) {
-            json &jp = clips.back()["privacy"] = json::object();
-            if (c.blurPlates)
-                jp["plates"] = true;
-            if (!c.plateScan.isEmpty())
-                jp["scan"] = c.plateScan.toStdString();
-            if (!c.blurRemovals.empty())
-                jp["removed"] = blurRemovalsToJson(c.blurRemovals);
-            if (!c.blurAdditions.empty())
-                jp["added"] = blurAdditionsToJson(c.blurAdditions);
-        }
+        if (json privacy = privacyToJson(c); !privacy.is_null())
+            clips.back()["privacy"] = std::move(privacy);
         if (!c.marks.isEmpty())
             clips.back()["marks"] = marksToJson(c.marks);
         if (!c.hiddenMarks.isEmpty())
@@ -1692,6 +1824,7 @@ QByteArray Project::buildDocument(const QDir *projectDir) const
     json media = json::array();
     bool anyParts = false;     // a recording in several files
     bool anyMediaMark = false; // a file's highlight marks
+    bool anyMediaSettings = false; // a video's own stabilization and colour
     for (const MediaItem &m : m_mediaPool->items()) {
         media.push_back({
             {"source", (projectDir ? storedPath(m.path, *projectDir) : m.path).toStdString()},
@@ -1728,6 +1861,20 @@ QByteArray Project::buildDocument(const QDir *projectDir) const
             media.back()["hiddenMarks"] = marksToJson(m.hiddenMarks);
         anyMediaMark = anyMediaMark || media.back().contains("marks") ||
                        media.back().contains("hiddenMarks");
+        if (m.kind == MediaItem::Kind::Clip360 && m.settings) {
+            media.back()["stabilization"] = stabilizationToJson(m.settings->stabilization);
+            media.back()["color"] = colorGradeToJson(m.settings->color, projectDir);
+            anyMediaSettings = true;
+        }
+        if (const QList<MediaClip> mc = m_mediaPool->clipsOf(m.path); !mc.isEmpty()) {
+            // In the order they were made, so ids and names read back alike.
+            json jclips = json::array();
+            for (const MediaClip &c : m_mediaPool->clips())
+                if (c.clip.sourcePath == m.path)
+                    jclips.push_back(mediaClipToJson(c, projectDir));
+            media.back()["clips"] = std::move(jclips);
+            anyMediaSettings = true;
+        }
     }
 
     // The project-wide stitch settings an older build reads: the clips' own.
@@ -1738,7 +1885,8 @@ QByteArray Project::buildDocument(const QDir *projectDir) const
     }
     json doc = {
         {"format", kFormatTag},
-        {"version", anyEffect                     ? kEffectsFormatVersion
+        {"version", anyMediaSettings              ? kMediaSettingsFormatVersion
+                    : anyEffect               ? kEffectsFormatVersion
                     : anyViewShape            ? kViewShapeFormatVersion
                     : anyParts || anyMediaMark ? kPartsFormatVersion
                     : anyMark                 ? kMarkFormatVersion
@@ -1788,6 +1936,7 @@ bool Project::applyDocument(const QByteArray &text, const QDir *projectDir, QStr
     std::vector<ParsedTransition> parsedTransitions;
     int parsedVersion = kFormatVersion;
     QList<MediaItem> parsedMedia;
+    QList<MediaClip> parsedMediaClips;
     try {
         const json doc = json::parse(text.begin(), text.end());
 
@@ -1893,20 +2042,10 @@ bool Project::applyDocument(const QByteArray &text, const QDir *projectDir, QStr
                 double(parsedOutput.width) / double(std::max(1, parsedOutput.height));
             if (jc.contains("reframe"))
                 pc.reframeKeys = reframeKeysFromJson(jc.at("reframe"), version, outAspect);
-            if (jc.contains("split") && jc.at("split").is_object()) {
-                const json &js = jc.at("split");
-                pc.split.layout = pane::layoutFromName(js.value("layout", std::string()).c_str());
-                pc.split.gap = js.value("gap", pc.split.gap);
-                pc.split.gapRgb = colorFromJson(js, "gapColor", pc.split.gapRgb);
-                // A pane's keys are relative to its own aspect.
-                const std::vector<pane::Rect> rects =
-                    pane::rects(pc.split, parsedOutput.width, parsedOutput.height);
-                if (js.contains("panes") && js.at("panes").is_array())
-                    for (size_t i = 0; i < js.at("panes").size() && i < pc.paneKeys.size(); ++i)
-                        pc.paneKeys[i] = reframeKeysFromJson(
-                            js.at("panes")[i], version,
-                            i + 1 < rects.size() ? rects[i + 1].aspect() : outAspect);
-            }
+            // A pane's keys are relative to its own aspect.
+            if (jc.contains("split"))
+                splitFromJson(jc.at("split"), version, parsedOutput.width, parsedOutput.height,
+                              pc.split, pc.paneKeys);
             parsed.push_back(std::move(pc));
         }
 
@@ -2007,8 +2146,20 @@ bool Project::applyDocument(const QByteArray &text, const QDir *projectDir, QStr
                     m.marks = marksFromJson(jm.at("marks"));
                 if (m.kind == MediaItem::Kind::Clip360 && jm.contains("hiddenMarks"))
                     m.hiddenMarks = marksFromJson(jm.at("hiddenMarks"));
+                if (m.kind == MediaItem::Kind::Clip360 && jm.contains("stabilization")) {
+                    MediaItem::Settings st;
+                    st.stabilization = stabilizationFromJson(jm.at("stabilization"));
+                    st.color = colorGradeFromJson(jm.value("color", json::object()), projectDir);
+                    st.color.clamp();
+                    m.settings = st;
+                }
                 m.missing = !media::firstMissingFile(m).isEmpty();
                 media::checkParts(m);
+                if (m.kind == MediaItem::Kind::Clip360 && jm.contains("clips") &&
+                    jm.at("clips").is_array())
+                    for (const json &jc : jm.at("clips"))
+                        parsedMediaClips.append(
+                            mediaClipFromJson(jc, m, projectDir, version, parsedOutput));
                 parsedMedia.append(m);
             }
         }
@@ -2022,7 +2173,22 @@ bool Project::applyDocument(const QByteArray &text, const QDir *projectDir, QStr
     // Everything parsed -- now it's safe to replace the model. The pool first:
     // rebuilding the timeline adds the sources it lacks (an older project).
     m_rebuilding = true;
-    m_mediaPool->setItems(parsedMedia);
+    {
+        // A clip without an id of its own (or one taken) gets the next free
+        // one.
+        QSet<int> ids;
+        int next = 1;
+        for (const MediaClip &c : parsedMediaClips)
+            next = std::max(next, c.id + 1);
+        for (MediaClip &c : parsedMediaClips) {
+            if (c.id <= 0 || ids.contains(c.id))
+                c.id = next++;
+            ids.insert(c.id);
+            if (c.name.trimmed().isEmpty())
+                c.name = media::nextClipName(parsedMediaClips);
+        }
+    }
+    m_mediaPool->setItems(parsedMedia, parsedMediaClips);
     m_timeline->clear();
     setPreviewStitch(parsedStitch);
     setOutput(parsedOutput);

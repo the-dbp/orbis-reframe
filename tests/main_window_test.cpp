@@ -25,6 +25,8 @@
 #include "SettingsPanel.h"
 #include "SettingsSidebar.h"
 #include "panels/StabilizationPanel.h"
+#include "panels/ColourPanel.h"
+#include "ClipModeWidget.h"
 #include "MediaPoolPanel.h"
 #include "EffectsPanel.h"
 #include "PlayerBar.h"
@@ -3259,6 +3261,127 @@ void testMediaPreview(const Ctx &c)
     settle();
 }
 
+// Clip mode: a 360 video previewed shows, in the timeline's place, the video
+// and the clips cut from it. I starts a clip at the playhead, O ends it; a
+// clip selected keeps the playhead and the player bar to itself, takes K
+// and the Colour panel's edits (not the timeline), and Esc goes back to the
+// video, then to the timeline. A clip goes onto the timeline as a copy;
+// Ctrl+E is on for it with the timeline empty or not.
+void testClipMode(const Ctx &c)
+{
+    auto *panel = find<MediaPoolPanel>(c.w, "mediaPoolPanel");
+    auto *strip = find<ClipModeWidget>(c.w, "clipModeWidget");
+    auto *time = find<QToolButton>(c.w, "playerTime");
+    auto *row = find<QWidget>(c.w, "playerSourceRow");
+    auto *colour = c.w->findChild<ColourPanel *>();
+    QAction *undo = action(c, "undoAction");
+    QAction *exportAction = action(c, "exportAction");
+    if (!panel || !strip || !time || !row || !colour || !undo || !exportAction)
+        return;
+    const QString clipD = QDir(c.dir).filePath(QStringLiteral("VID_20260101_140000_00_004.insv"));
+    writeFile(clipD);
+    emit panel->filesDropped({clipD});
+    MediaPool *pool = c.project->mediaPool();
+    CHECK(waitFor([&] { return pool->contains(clipD); }));
+    settle();
+    const int clips = c.timeline->count();
+    const int timelineKeys = clips ? c.timeline->clipAt(0).reframe.count() : 0;
+    const auto shows = [&](qint64 ms, qint64 durationMs) {
+        return time->text() == PlayerBar::formatTime(ms, kFps) + QStringLiteral(" / ") +
+                                   PlayerBar::formatTime(durationMs, kFps);
+    };
+
+    emit panel->createClipsRequested(clipD);
+    CHECK(waitFor([&] { return wasOpened(clipD); }));
+    CHECK(strip->isVisibleTo(c.w) && !c.timelineWidget->isVisibleTo(c.w));
+    CHECK(strip->selected() == 0);
+    key(c, Qt::Key_Home);
+    key(c, Qt::Key_Right, Qt::ShiftModifier); // 1 s in
+    CHECK(waitFor([&] { return shows(1000, kClipMs); }));
+    // The video itself takes no keyframes.
+    key(c, Qt::Key_K);
+    CHECK(row->isVisibleTo(c.w) && pool->clips().isEmpty());
+
+    // I: a clip from the playhead to the end, selected; the bar is the clip's.
+    key(c, Qt::Key_I);
+    CHECK(pool->clipCount(clipD) == 1);
+    const int id = pool->clips().isEmpty() ? 0 : pool->clips().first().id;
+    const MediaClip *mc = pool->clip(id);
+    CHECK(mc && mc->name == QStringLiteral("video 1"));
+    CHECK(mc && mc->clip.trimInMs == 1000 && mc->clip.trimOutMs == kClipMs);
+    CHECK(strip->selected() == id);
+    CHECK(waitFor([&] { return shows(0, kClipMs - 1000); }));
+    // O: ends it at the playhead.
+    key(c, Qt::Key_Right, Qt::ShiftModifier);
+    CHECK(waitFor([&] { return shows(1000, kClipMs - 1000); }));
+    key(c, Qt::Key_O);
+    mc = pool->clip(id);
+    CHECK(mc && mc->clip.trimOutMs == 2000);
+    CHECK(waitFor([&] { return shows(1000, 1000); }));
+    // Home / End: its in and out; the playhead stays inside it.
+    key(c, Qt::Key_Home);
+    CHECK(waitFor([&] { return shows(0, 1000); }));
+    key(c, Qt::Key_Right, Qt::ShiftModifier);
+    key(c, Qt::Key_Right, Qt::ShiftModifier);
+    CHECK(waitFor([&] { return shows(1000, 1000); }));
+    // K: the clip's keyframe, not the timeline's; the preview stays.
+    settle();
+    key(c, Qt::Key_K);
+    mc = pool->clip(id);
+    CHECK(mc && mc->clip.reframe.count() == 1);
+    CHECK(row->isVisibleTo(c.w));
+    CHECK(!clips || c.timeline->clipAt(0).reframe.count() == timelineKeys);
+    // The Colour panel edits the clip's grade; undo keeps the clip shown.
+    settle();
+    ColorGrade g = mc ? mc->clip.color : ColorGrade{};
+    g.exposureEv = 0.5f;
+    emit colour->gradeEdited(g);
+    mc = pool->clip(id);
+    CHECK(mc && mc->clip.color.exposureEv == 0.5f);
+    const MediaItem *video = pool->item(clipD);
+    CHECK(video && (!video->settings || video->settings->color.exposureEv == 0.0f));
+    settle();
+    undo->trigger();
+    mc = pool->clip(id);
+    CHECK(mc && mc->clip.color.exposureEv == 0.0f);
+    CHECK(row->isVisibleTo(c.w) && strip->isVisibleTo(c.w) && strip->selected() == id);
+    // Ctrl+E is for the clip.
+    CHECK(exportAction->isEnabled());
+
+    // Esc: the video, then the timeline.
+    key(c, Qt::Key_Escape);
+    CHECK(strip->selected() == 0 && row->isVisibleTo(c.w));
+    key(c, Qt::Key_Escape);
+    CHECK(!row->isVisibleTo(c.w) && !strip->isVisibleTo(c.w) && c.timelineWidget->isVisibleTo(c.w));
+
+    // Opening it from the Media tab selects it in its video.
+    emit panel->clipOpenRequested(id);
+    CHECK(strip->isVisibleTo(c.w) && strip->selected() == id);
+
+    // Onto the timeline: a copy, with its edits; the timeline is shown.
+    settle();
+    emit panel->clipsAddRequested({id});
+    CHECK(c.timeline->count() == clips + 1);
+    if (c.timeline->count() == clips + 1) {
+        const ClipItem &t = c.timeline->clipAt(clips);
+        CHECK(t.sourcePath == clipD && t.trimInMs == 1000 && t.trimOutMs == 2000);
+        CHECK(t.reframe.count() == 1);
+        CHECK(!strip->isVisibleTo(c.w));
+        settle();
+        undo->trigger();
+    }
+    CHECK(c.timeline->count() == clips);
+    // The video can't go while it has clips; deleting the clip is undoable.
+    pool->removeClip(id);
+    CHECK(pool->clips().isEmpty());
+    settle();
+    undo->trigger();
+    CHECK(pool->clipCount(clipD) == 1);
+    settle();
+    pool->remove({clipD});
+    settle();
+}
+
 // The Transitions tab's "Add at the nearest cut": a crossfade at the cut
 // nearest the playhead, selected, the Transition tab showing it -- why it
 // doesn't play with no footage past the trims, its duration edited there;
@@ -5015,6 +5138,7 @@ int main(int argc, char **argv)
             testOverlayLayers(c);
             testFlatMainClip(c);
             testMediaPreview(c);
+            testClipMode(c);
             testHlgClip(c);
             testTitle(c);
             testTitlePresets(c);

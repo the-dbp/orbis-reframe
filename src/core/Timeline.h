@@ -218,6 +218,12 @@ public slots:
     // privacy, fit, marks) and a copy of its linked sound; the clips after it move
     // right. Returns the copy's id, or 0 if there's no such clip.
     int duplicateClip(int clipId);
+    // Give clip `clipId` `from`'s edits, through the setters (so each says
+    // what changed): trim, reframe keys and split, colour, effects,
+    // stabilization, speed, privacy blur, marks -- what a clip cut from a
+    // video in its preview (MediaClip) has. Not its file, nor what's kept
+    // per file (stitch settings, measurements).
+    void applyClipEdits(int clipId, const ClipItem &from);
     // Drop every clip, transition and extra track.
     void clear();
 

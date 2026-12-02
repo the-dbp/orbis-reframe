@@ -54,6 +54,8 @@ class TrackFiles;
 class ProjectLibraryPage;
 class Timeline;
 struct ClipItem;
+struct MediaClip;
+class ClipModeWidget;
 class EquirectViewportWindow;
 class PlaybackController;
 class ProxyOfferBar;
@@ -217,6 +219,13 @@ private:
     static ExportPart exportPart(const Timeline &tl, qint64 fromMs, qint64 toMs);
     ExportPart currentExportPart() const; // the export range's, else the whole's
     double exportFps() const;
+    // The export window for exportSource(), titled m_exportTitle, offering
+    // m_exportSuggestedPath. exportFlatVideo opens it for the timeline,
+    // exportMediaClip for a clip's one-clip timeline (exported whole).
+    void openExportDialog();
+    // What's being exported: a clip's timeline of its own while there's
+    // one (m_clipExportTimeline), else the timeline.
+    const Timeline &exportSource() const;
     // One timeline clip as the export renders it (renderjobs::clipJob).
     ReframeExportController::ClipJob exportJobFor(const ClipItem &c) const;
     // Player bar camera button / Ctrl+Shift+P: render the frame at the
@@ -349,6 +358,59 @@ private:
     // and its camera's it doesn't hide (MediaItem::marks), none on the
     // timeline. Again after each change to the media pool.
     void showSourceMarks();
+    // A 360 file previewed is shown with its own stabilization and colour
+    // (MediaItem::settings), which the Stabilization and Colour panels edit
+    // while it's shown. settingsClip() is the clip those panels show: the
+    // file's (m_sourceClip), else editClipId()'s.
+    const ClipItem *settingsClip() const;
+    bool editingSourceSettings() const { return previewing() && m_sourceClip.has_value(); }
+    void setSourceStabilization(const orbiscore::StabConfig &stab);
+    void setSourceGrade(const ColorGrade &grade);
+    // The pool changed: the file previewed's settings, if they did, onto
+    // the picture and the panels.
+    void sourceSettingsChanged();
+    // The grade and paths presented frames take (FrameViewCache), with the
+    // file previewed's grade.
+    void updateFrameViews();
+    // Clip mode (MainWindowClips.cpp): a 360 video previewed shows, in the
+    // timeline's place, the video, the clips cut from it (MediaClip) and the
+    // selected one's keyframes (m_clipModeWidget). m_sourceClipSel is the
+    // selected clip (0: the video itself); m_sourceClip is what's shown --
+    // the video with its settings, or the clip as it exports.
+    void connectClipMode();
+    bool inClipMode() const;
+    const MediaClip *selectedSourceClip() const;
+    // The selected clip's in: where the player bar's 0:00 is.
+    qint64 sourceBarOffset() const;
+    qint64 clampToSourceClip(qint64 sourceMs) const;
+    // The video as it plays with its own settings (m_sourceVideoClip and
+    // MediaItem::settings).
+    ClipItem sourceVideoClip() const;
+    // m_sourceClip again from the pool: the picture, panels and the strip.
+    void rebuildSourceClip();
+    void refreshClipMode();
+    // Select a clip of the video previewed (0: the video). Pauses, unless
+    // `keepPlaying`; the playhead goes to the clip's in from outside it.
+    void selectSourceClip(int clipId, bool keepPlaying);
+    // `edit` on a copy of the selected clip, put back in the pool.
+    void editSourceClip(const std::function<void(ClipItem &)> &edit);
+    // I and O: start a clip at the playhead (to the video's end) and
+    // select it; end the selected one at the playhead and stop there.
+    void startSourceClip();
+    void endSourceClip();
+    // [ / ], K and its kin, M / Shift+M on the selected clip; false when
+    // the timeline's are meant (not in clip mode, or for marks no clip).
+    bool trimSourceClipAtPlayhead(bool in);
+    enum class KeyEdit { Set, Delete, Clear };
+    bool keySourceClip(KeyEdit what);
+    bool markSourceClip(bool add);
+    int sourceClipPane() const;
+    // A clip's right-click menu (the strip's, the Media tab's) and what
+    // it offers.
+    void openMediaClip(int clipId);
+    void showMediaClipMenu(int clipId, const QPoint &globalPos);
+    void addMediaClipToTimeline(int clipId, int index);
+    void exportMediaClip(int clipId);
     // undo() / redo() of a step that changed only the media pool (a mark
     // set in the preview) leave the file previewed shown, where it was.
     void undoRedoKeepingSource(const std::function<void()> &step);
@@ -380,6 +442,9 @@ private:
     // Reflect the panel's clip's (editClipId()) stabilization in the
     // Stabilization panel; greyed out without one.
     void syncStabilizationPanel();
+    // The Stabilization panel's edit onto the clip it shows: a timeline
+    // clip, or the file previewed (setSourceStabilization).
+    void setPanelStabilization(const ClipItem &c, const orbiscore::StabConfig &cfg);
     // Direction lock: the source time (s) of clip `c` under the playhead,
     // whose heading the view holds; the clip's first frame when the playhead
     // is on another clip.
@@ -415,7 +480,8 @@ private:
     bool confirmStalePrivacy(const QString &title, const QStringList &warnings);
     // Before an export: false, after saying which, when any of `missing`
     // (source files) is missing -- the user sorts them out first.
-    bool checkSourcesPresent(const QStringList &missing);
+    bool checkSourcesPresent(const Timeline &timeline, const QString &title,
+                             const QStringList &missing);
     void startPlateScan();
     // "Blur a plate…": arm / disarm the box select for it; follow the plate
     // in a drawn box (output-rect fractions) from the playhead on.
@@ -765,6 +831,15 @@ private:
     // (Timeline::newClip; id PlaybackController::kSourceClipId): its
     // stabilization is built and published like a timeline clip's.
     std::optional<ClipItem> m_sourceClip;
+    // The video previewed as it would play at the timeline's end, without
+    // its own settings (showSource); unset for a flat video or audio file.
+    std::optional<ClipItem> m_sourceVideoClip;
+    int m_sourceClipSel = 0;
+    ClipModeWidget *m_clipModeWidget = nullptr;
+    // A clip's export plays from a timeline of its own, kept while it runs.
+    std::unique_ptr<Timeline> m_clipExportTimeline;
+    QString m_exportTitle;
+    QString m_exportSuggestedPath;
 
     PlaybackController *m_controller = nullptr;
     QThread *m_playbackThread = nullptr;

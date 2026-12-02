@@ -552,6 +552,9 @@ if(FFMPEG_FOUND)
         src/ui/DurationText.h
         src/ui/MediaPoolPanel.cpp
         src/ui/MediaPoolPanel.h
+        src/ui/ClipModeWidget.cpp
+        src/ui/ClipModeWidget.h
+        src/ui/MainWindowClips.cpp
         src/ui/MediaProbe.cpp
         src/ui/MediaProbe.h
         src/ui/MediaRemoval.cpp
@@ -1065,6 +1068,16 @@ if(Qt6Test_FOUND)
     target_include_directories(media_pool_test PRIVATE src/ui)
     target_link_libraries(media_pool_test PRIVATE reframe_model Qt6::Widgets Qt6::Test)
     add_test(NAME media_pool_test COMMAND media_pool_test)
+
+    # Clip mode's strip: lanes, selecting, seeking, trimming (no GPU).
+    add_executable(clip_mode_widget_test tests/clip_mode_widget_test.cpp
+        src/ui/ClipModeWidget.cpp src/ui/ClipModeWidget.h
+        src/ui/Theme.cpp src/ui/Theme.h
+        resources/resources.qrc)
+    set_target_properties(clip_mode_widget_test PROPERTIES AUTOMOC ON AUTORCC ON)
+    target_include_directories(clip_mode_widget_test PRIVATE src/ui)
+    target_link_libraries(clip_mode_widget_test PRIVATE reframe_model Qt6::Widgets Qt6::Test)
+    add_test(NAME clip_mode_widget_test COMMAND clip_mode_widget_test)
 
     # The edit toolbar above the timeline, found by objectName (no GPU).
     add_executable(edit_toolbar_test tests/edit_toolbar_test.cpp

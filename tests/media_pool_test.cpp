@@ -568,6 +568,105 @@ void testMediaTabStatusAndEmpty(MediaTabFixture &f)
     list->viewport()->repaint();
 }
 
+// A 360 video's clips (MediaClip): rows under it, cells after it in the grid;
+// a click opens one, a double-click or Add to timeline adds it, a drag
+// carries their ids, and the video can't be removed while it has them.
+void testMediaTabClips()
+{
+    MediaTabFixture f;
+    MediaPool &pool = f.pool;
+    pool.add({f.clip1, MediaItem::Kind::Clip360, 61000, 3840, 3840, 29.97});
+    pool.add({f.clip2, MediaItem::Kind::Clip360, 42000, 2880, 2880, 29.97});
+    ClipItem e;
+    e.trimInMs = 5000;
+    e.trimOutMs = 17000;
+    const int one = pool.addClip(f.clip1, e);
+    e.trimInMs = 1000;
+    const int two = pool.addClip(f.clip1, e);
+    MediaPoolPanel panel(&pool);
+    panel.resize(300, 500);
+    panel.show();
+    MediaPoolList *list = panel.list();
+    QTreeWidgetItem *video = row(list, QStringLiteral("VID_1.insv"));
+    CHECK(video && video->childCount() == 2);
+    if (!video || video->childCount() != 2)
+        return;
+    CHECK(video->isExpanded());
+    CHECK(video->data(0, MediaPoolPanel::DetailsRole).toString() ==
+          QStringLiteral("360° · 1:01 · 2 clips"));
+    QTreeWidgetItem *first = video->child(0); // by their in
+    CHECK(first->data(0, MediaPoolPanel::ClipIdRole).toInt() == two);
+    CHECK(first->text(0) == QStringLiteral("video 2"));
+    CHECK(first->data(0, MediaPoolPanel::DetailsRole).toString().startsWith(
+        QStringLiteral("0:16 · 0:01 to 0:17")));
+    CHECK(row(list, QStringLiteral("VID_2.insv"))->childCount() == 0);
+
+    // A click opens it; a double-click adds it.
+    QSignalSpy open(&panel, &MediaPoolPanel::clipOpenRequested);
+    QSignalSpy add(&panel, &MediaPoolPanel::clipsAddRequested);
+    emit list->itemClicked(video->child(1), 0);
+    CHECK(open.size() == 1 && open.last().at(0).toInt() == one);
+    emit list->itemDoubleClicked(video->child(1), 0);
+    CHECK(add.size() == 1 && add.last().at(0).value<QList<int>>() == QList<int>{one});
+
+    // The clip rows aren't files: not in the selected paths; Add to
+    // timeline takes them as clips.
+    list->clearSelection();
+    video->child(0)->setSelected(true);
+    CHECK(panel.selectedPaths().isEmpty());
+    CHECK(panel.selectedClipIds() == QList<int>{two});
+    if (auto *addAction = find<QAction>(&panel, "mediaAddToTimelineAction")) {
+        CHECK(addAction->isEnabled());
+        addAction->trigger();
+        CHECK(add.size() == 2 && add.last().at(0).value<QList<int>>() == QList<int>{two});
+    }
+
+    // Dragged out, they carry their ids.
+    std::unique_ptr<QMimeData> mime(
+        list->model()->mimeData({list->indexFromItem(video->child(0)),
+                                 list->indexFromItem(video->child(1))}));
+    CHECK(mime && mime->hasFormat(QString::fromLatin1(media::kClipMimeType)));
+    if (mime) { // in whichever order the view hands them over
+        QList<QByteArray> ids = mime->data(QString::fromLatin1(media::kClipMimeType)).split(',');
+        std::sort(ids.begin(), ids.end(),
+                  [](const QByteArray &x, const QByteArray &y) { return x.toInt() < y.toInt(); });
+        CHECK(ids == (QList<QByteArray>{QByteArray::number(std::min(one, two)),
+                                        QByteArray::number(std::max(one, two))}));
+    }
+
+    // A video with clips stays.
+    panel.selectPaths({f.clip1});
+    if (auto *remove = find<QAction>(&panel, "mediaRemoveAction")) {
+        CHECK(!remove->isEnabled());
+        panel.selectPaths({f.clip2});
+        CHECK(remove->isEnabled());
+    }
+
+    // The clip shown in clip mode is marked.
+    panel.setPreviewClip(one);
+    video = row(list, QStringLiteral("VID_1.insv"));
+    CHECK(MediaPoolPanel::Preview(video->child(1)->data(0, MediaPoolPanel::PreviewRole).toInt()) !=
+          MediaPoolPanel::Preview::None);
+    CHECK(MediaPoolPanel::Preview(video->child(0)->data(0, MediaPoolPanel::PreviewRole).toInt()) ==
+          MediaPoolPanel::Preview::None);
+
+    // The grid: a cell per clip after its video's.
+    panel.setViewMode(MediaPoolPanel::ViewMode::Grid);
+    MediaPoolGrid *grid = panel.grid();
+    QStringList cells;
+    for (int i = 0; i < grid->count(); ++i)
+        cells << grid->item(i)->text();
+    CHECK(cells == (QStringList{QStringLiteral("VID_1.insv"), QStringLiteral("video 2"),
+                                QStringLiteral("video 1"), QStringLiteral("VID_2.insv")}));
+    emit grid->itemClicked(grid->item(2));
+    CHECK(open.size() == 2 && open.last().at(0).toInt() == one);
+
+    // Deleting a clip takes its row away.
+    pool.removeClip(one);
+    panel.setViewMode(MediaPoolPanel::ViewMode::List);
+    CHECK(row(list, QStringLiteral("VID_1.insv"))->childCount() == 1);
+}
+
 void testMediaTab()
 {
     MediaTabFixture f;
@@ -1097,6 +1196,7 @@ int main(int argc, char **argv)
     testSidebarResize();
     testMediaTab();
     testMediaGridAndZoom();
+    testMediaTabClips();
     testReplacedFile();
     if (g_failures == 0)
         std::printf("media_pool_test: all checks passed\n");

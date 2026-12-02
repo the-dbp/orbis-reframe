@@ -132,23 +132,91 @@ While a file plays this way:
 - drag in a 360° clip to look around, and turn the mouse wheel to zoom.
   That's only looking: it sets no keyframes, even with reframe authoring
   armed;
-- a 360° clip is stitched and stabilized as it would be if you put it on
-  the timeline now (with the stabilization of the last 360° clip on the
-  timeline; none if there isn't one), but without colour or a split screen:
-  those are set on a clip, once it's on the timeline;
+- a 360° clip shows in clip mode (below), in the timeline's place, and has
+  its own stabilization and colour: the **Stabilization** and **Colour**
+  tabs of the settings sidebar show and change the file's, not a timeline
+  clip's, while it's previewed. They're saved in the project and
+  undone with `Ctrl+Z` like any edit, and putting the file on the timeline
+  gives the clip a copy of them; changing them later leaves clips already
+  made as they are. Until you change them, the file is stabilized as it
+  would be if you put it on the timeline now (with the stabilization of
+  the last 360° clip on the timeline; none if there isn't one) and shown
+  without colour. It's stitched as it would be on the timeline, and has no
+  split screen;
 - **Media information** in the settings sidebar shows the file previewed
   ([Media information](media-information.md));
 - a video shows as it would as the only clip on the video track, fitted
   into the project's picture; an audio file plays with a black picture.
 
 To go back to the timeline, click **Back to timeline** on the line over the
-player bar, press `Esc`, or click the timeline. Anything you do to the
+player bar (or over the clips in clip mode), press `Esc`, or click the
+timeline. Anything you do to the
 timeline -- putting the file on it with a double-click or a drag, a trim, a
 keyframe (`K`), undo of a change to the timeline -- also goes back to it
 first or right after, so you always see what you changed. Undoing a mark
-you set in the file keeps it previewed. The view, and the playhead, are
-where they were before the preview. Of a preview, only the file's marks are
-saved in the project.
+you set in the file, or a change to its stabilization or colour, keeps it
+previewed. The view, and the playhead, are where they were before the
+preview. Of a preview, the file's marks, stabilization and colour, and its
+clips, are saved in the project.
+
+### Clip mode
+
+Clip mode cuts clips out of a 360° video and exports each one on its own,
+without the timeline: for footage you only stitch, reframe and stabilize
+here and edit further in another program, or a session with a few waves in
+it. Preview a 360° video (above), or right-click it in the **Media** tab and
+choose **Create clips…**. The timeline's place then shows the video on one
+track, the clips cut from it under it (stacked where they overlap), the
+selected clip's keyframes on a lane of their own, and a ruler over them.
+The wheel scrolls along it; `Ctrl` + wheel zooms.
+
+- **Nothing selected** is the video: `Space` plays all of it, dragging the
+  view only looks around (no keyframes), and **Stabilization** and
+  **Colour** edit the video's own settings.
+- **A clip selected** is that clip, as it exports. The playhead stays
+  inside it: `Space` plays to its out and stops there (and from its in
+  again), `Home` / `End` go to its in and out, and the player bar's
+  progress and time are the clip's, from 0:00. **Stabilization** and
+  **Colour** edit the clip. `Esc` goes back to the video, and `Esc` again
+  to the timeline.
+- **Selecting**: a first click on a clip, or on the video's track, selects
+  it; the playhead stays where it is, or goes to the clip's in if it was
+  outside the clip. A second click on what's selected moves the playhead
+  there, and so does dragging along it. A click on the ruler moves the
+  playhead (inside the selected clip). Changing the selection while playing
+  pauses.
+- **Cutting**: `I` starts a clip at the playhead, running to the end of the
+  video, named *video 1*, *video 2*, ..., and selects it; playback goes on.
+  `O` ends the selected clip at the playhead, where playback stops. `[` /
+  `]` trim it as on the timeline, and dragging a clip's edge makes it
+  longer or shorter, the viewport showing the frame at the edge. A clip
+  starts with the video's stabilization and colour and no keyframe: the
+  view stays where it was, and the clip shows ◇ until `K` sets one.
+- **Editing**: `K`, `Shift+K` and `Ctrl+Shift+K` set and delete the
+  selected clip's reframe keyframes, as do drags with reframe authoring
+  armed (`A`); `M` / `Shift+M` its highlight marks; `Delete` deletes the
+  clip. Every change is saved in the project and undone with `Ctrl+Z`,
+  and undoing keeps clip mode open.
+- **A clip's right-click menu** (on its bar, or its row in the **Media**
+  tab): **Edit** opens it in clip mode, **Rename…**, **Duplicate**,
+  **Export…**, **Add to timeline** (a copy, at the end of the timeline;
+  dragging the clip from the **Media** tab onto the timeline puts a copy
+  where it's dropped), and **Delete**.
+
+In the **Media** tab a video's clips are listed under it, with their
+length and where they are in the video (◇: no keyframes yet); in the grid
+they're tiles after the video's, with a scissors mark. A click on one opens
+it in clip mode; a double-click puts a copy on the timeline. A video with
+clips can't be removed from the project: delete its clips first. A clip
+takes its file's stitch settings and measurements, as the file's timeline
+clips do.
+
+`Ctrl+E` (**File ▸ Export flat video…**) exports what's shown: the selected
+clip in clip mode, otherwise the timeline; the window's title says which.
+A clip exports as a timeline with only that clip on it would, named after
+the clip, in the project's `exports/` folder, at the project's output size
+and frame rate. Transitions, overlays, titles, gauges and extra audio
+tracks belong to the timeline: a clip has none of them.
 
 ## The timeline
 

@@ -8,6 +8,7 @@
 
 #include <optional>
 
+#include "ClipItem.h"
 #include "HighlightMarks.h"
 #include "SourceGap.h"
 
@@ -57,6 +58,18 @@ struct MediaItem {
     // flat video has only its own; an audio file none.
     QList<qint64> marks;
     QList<qint64> hiddenMarks;
+    // A 360 video's own settings, set in the Media tab's preview: what the
+    // preview shows it with, and what a clip made from it starts with (a
+    // copy: editing them later leaves clips already made as they are).
+    // Unset until first edited -- and in a project from before them: the
+    // preview and a new clip then take what a clip at the timeline's end
+    // would (Timeline::newClip).
+    struct Settings {
+        orbiscore::StabConfig stabilization;
+        ColorGrade color;
+        bool operator==(const Settings &) const = default;
+    };
+    std::optional<Settings> settings;
 
     // `path`, then the companions.
     QStringList files() const { return QStringList{path} + companions; }
@@ -75,11 +88,32 @@ struct MediaItem {
         return path == o.path && kind == o.kind && durationMs == o.durationMs &&
                width == o.width && height == o.height && fps == o.fps &&
                companions == o.companions && parts == o.parts && missing == o.missing &&
-               marks == o.marks && hiddenMarks == o.hiddenMarks;
+               marks == o.marks && hiddenMarks == o.hiddenMarks && settings == o.settings;
     }
 };
 
+// A clip cut from a 360 video in its preview (clip mode): a clip as the
+// timeline has them, kept in the project beside the timeline, with a name of
+// its own. `clip` holds its edits: in and out, reframe keys and panes,
+// stabilization, colour, effects, privacy blur, marks; its sourcePath is the
+// video's. What is kept per file -- the stitch settings and the measurements
+// (sync fine-tune, seam correction, lens colour) -- isn't: a clip takes them
+// from its file, as its timeline clips do. Any number from one video,
+// overlapping or not; a clip is in the project from the moment it's made.
+struct MediaClip {
+    int id = 0; // unique in the project, kept in its file
+    QString name;
+    ClipItem clip;
+};
+
 namespace media {
+
+// What a drag of clips (MediaClip) out of the Media tab carries: their ids,
+// comma-separated. The timeline takes it like a clip file.
+inline constexpr char kClipMimeType[] = "application/x-orbis-reframe-media-clips";
+
+// "video 1", "video 2", ...: the first such name no clip in `clips` has.
+QString nextClipName(const QList<MediaClip> &clips);
 
 // What a file is by its extension: .insv, a flat video (mp4, mov, ...) or an
 // audio file (mp3, wav, ...). Nothing for anything else, the .lrv proxy
@@ -133,7 +167,8 @@ public:
     // Add `item` (its `missing` is set from the disk here). False, and
     // nothing changes, if its path is already in the pool.
     bool add(MediaItem item);
-    // Remove these paths; the ones not in the pool are ignored.
+    // Remove these paths, and their clips; the ones not in the pool are
+    // ignored.
     void remove(const QStringList &paths);
     // The file at `from` is `item` now (found again after a move or rename):
     // it takes `from`'s place in the list, or `from` just goes when `item`'s
@@ -156,8 +191,34 @@ public:
     void removeMark(const QString &path, qint64 sourceMs);
     void setMarkHidden(const QString &path, qint64 sourceMs, bool hidden);
     void showHiddenMarks(const QString &path);
+    // A 360 video's own settings (MediaItem::settings); the grade is
+    // clamped as a clip's. Refused on a flat video or an audio file. Emits
+    // changed() when they changed.
+    void setSettings(const QString &path, const MediaItem::Settings &settings);
+    // The clips cut from its videos (MediaClip), in the order they were made.
+    const QList<MediaClip> &clips() const { return m_clips; }
+    // Those of the video at `path`, by their in, then their out.
+    QList<MediaClip> clipsOf(const QString &path) const;
+    int clipCount(const QString &path) const;
+    // Null if no clip has `id`.
+    const MediaClip *clip(int id) const;
+    // A new clip of the 360 video at `path` with `edits` (sourcePath, the
+    // file's facts and an in and out inside the file set here), named
+    // `name` or the next "video N". Returns its id; 0, and nothing changes,
+    // for a file not in the pool or not a 360 video.
+    int addClip(const QString &path, const ClipItem &edits, const QString &name = QString());
+    // Its edits replaced by `edits`' (its id, name and file stay; the in
+    // and out are kept inside the file, ClipItem::kMinTrimMs apart).
+    // Emits changed() always: edits aren't compared (the project's undo
+    // drops a step that changed nothing).
+    void setClip(int id, const ClipItem &edits);
+    void renameClip(int id, const QString &name);
+    // A copy named "<name> copy" after it; its id.
+    int duplicateClip(int id);
+    void removeClip(int id);
+
     // Replace everything (a project load / undo). Emits changed() once.
-    void setItems(const QList<MediaItem> &items);
+    void setItems(const QList<MediaItem> &items, const QList<MediaClip> &clips = {});
     void clear() { setItems({}); }
 
 signals:
@@ -167,5 +228,10 @@ signals:
     void missingChanged();
 
 private:
+    // `c` as a clip of `m`: its file and facts, the in and out inside it.
+    static void fitClip(ClipItem &c, const MediaItem &m);
+
     QList<MediaItem> m_items;
+    QList<MediaClip> m_clips;
+    int m_nextClipId = 1;
 };

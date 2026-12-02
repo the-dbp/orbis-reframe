@@ -84,6 +84,7 @@
 #include "../core/Autosave.h"
 #include "WaveformCache.h"
 #include "ClipFactsCache.h"
+#include "ClipModeWidget.h"
 #include "TelemetryCache.h"
 #include "PlayerBar.h"
 #include "ProxyOfferBar.h"
@@ -124,6 +125,8 @@ MainWindow::MainWindow(QVulkanInstance *vulkanInstance, ClipBackend clipBackend,
     qApp->installEventFilter(this); // see eventFilter(): release text fields
 
     m_timelineWidget = new TimelineWidget(this);
+    m_clipModeWidget = new ClipModeWidget(this); // in its place in clip mode
+    m_clipModeWidget->hide();
     m_waveforms = new WaveformCache(this); // the timeline's waveforms (scanned in the background)
     m_clipFacts = new ClipFactsCache(m_clipBackend.probe, this);
     m_telemetry = new TelemetryCache({}, this);
@@ -150,6 +153,7 @@ MainWindow::MainWindow(QVulkanInstance *vulkanInstance, ClipBackend clipBackend,
     setupViewMenu();
     setupKeyboardShortcuts();
     connectController();
+    connectClipMode();
     connectPlayerBar();
     setupMediaCheck();
     connectFullScreen();
@@ -385,17 +389,26 @@ void MainWindow::setupSourcesSidebar()
     };
     connect(m_project->mediaPool(), &MediaPool::changed, this, previewGone);
     connect(m_project->mediaPool(), &MediaPool::changed, this, &MainWindow::showSourceMarks);
+    connect(m_project->mediaPool(), &MediaPool::changed, this, &MainWindow::sourceSettingsChanged);
     // The marks on the player bar's strip are the file previewed's.
+    // A clip selected in clip mode: its marks, on its own time.
     connect(m_playerBar, &PlayerBar::markDeleteRequested, this, [this](qint64 ms) {
-        if (previewing())
+        if (selectedSourceClip())
+            editSourceClip([ms, this](ClipItem &c) { c.removeMark(ms + sourceBarOffset()); });
+        else if (previewing())
             m_project->mediaPool()->removeMark(m_sourcePath, ms);
     });
     connect(m_playerBar, &PlayerBar::markHideRequested, this, [this](qint64 ms) {
-        if (previewing())
+        if (selectedSourceClip())
+            editSourceClip(
+                [ms, this](ClipItem &c) { c.setMarkHidden(ms + sourceBarOffset(), true); });
+        else if (previewing())
             m_project->mediaPool()->setMarkHidden(m_sourcePath, ms, true);
     });
     connect(m_playerBar, &PlayerBar::hiddenMarksShowRequested, this, [this] {
-        if (previewing())
+        if (selectedSourceClip())
+            editSourceClip([](ClipItem &c) { c.showHiddenMarks(); });
+        else if (previewing())
             m_project->mediaPool()->showHiddenMarks(m_sourcePath);
     });
     connect(m_project->mediaPool(), &MediaPool::missingChanged, this, previewGone);
@@ -429,6 +442,7 @@ void MainWindow::setupLayout(QWidget *viewportContainer)
     timelineLayout->setSpacing(0);
     timelineLayout->addWidget(m_editToolbar, 0);
     timelineLayout->addWidget(m_timelineWidget, 1);
+    timelineLayout->addWidget(m_clipModeWidget, 1);
 
     // Right: the settings sidebar. Each section is wired to Project /
     // PlaybackController / the clip under the playhead below.
@@ -603,7 +617,7 @@ void MainWindow::setupPlayback()
     m_controller->setViewProvider(m_frameViews.provider());
     // The copy of every clip's reframe path and grade that presented frames
     // take their view from: refreshed with any change to them or the clips.
-    const auto views = [this] { m_frameViews.update(*m_timeline); };
+    const auto views = [this] { updateFrameViews(); };
     connect(m_timeline, &Timeline::clipReframeChanged, this, views);
     connect(m_timeline, &Timeline::clipColorChanged, this, views);
     connect(m_timeline, &Timeline::clipEffectsChanged, this, views);
@@ -653,17 +667,18 @@ void MainWindow::connectTimeline()
     });
     // The player bar's progress strip scrubs like the ruler -- in the file
     // previewed while there is one.
+    // A clip selected in clip mode: the bar is the clip, from 0:00.
     connect(m_playerBar, &PlayerBar::seekRequested, this, [this, seekTo](qint64 ms) {
         if (previewing())
             QMetaObject::invokeMethod(m_controller, "seekSource", Qt::QueuedConnection,
-                                      Q_ARG(qint64, ms));
+                                      Q_ARG(qint64, clampToSourceClip(ms + sourceBarOffset())));
         else
             seekTo(ms);
     });
     connect(m_playerBar, &PlayerBar::scrubRequested, this, [this, scrubTo](qint64 ms) {
         if (previewing())
             QMetaObject::invokeMethod(m_controller, "scrubSource", Qt::QueuedConnection,
-                                      Q_ARG(qint64, ms));
+                                      Q_ARG(qint64, clampToSourceClip(ms + sourceBarOffset())));
         else
             scrubTo(ms);
     });
@@ -991,8 +1006,11 @@ void MainWindow::connectReframe()
                 m_frameViews.setDragging(active);
             });
     connect(m_viewport, &EquirectViewportWindow::lookCommitted, this, [this] {
-        if (previewing()) // only looking around in a Media tab file
+        if (previewing()) { // only looking around in a Media tab file...
+            if (m_reframeArmed && selectedSourceClip()) // ...or a clip's key
+                keySourceClip(KeyEdit::Set);
             return;
+        }
         if (m_reframeArmed && m_clipId)
             m_timeline->upsertClipReframeKey(
                 m_clipId, m_lastPositionMs, m_viewport->Pose(), playingPane());
@@ -1432,8 +1450,16 @@ void MainWindow::connectController()
             [this](qint64 timelineMs, qint64 atNs) {
                 if (m_positionsAreSource) { // a Media tab file's (showSource)
                     m_sourcePositionMs = timelineMs;
-                    m_playerBar->setPosition(timelineMs);
+                    m_playerBar->setPosition(timelineMs - sourceBarOffset());
                     m_audioPlayer->notePlaybackPosition(timelineMs, atNs);
+                    if (inClipMode())
+                        m_clipModeWidget->setPosition(timelineMs);
+                    // A clip selected plays to its out and stops there.
+                    if (const MediaClip *mc = selectedSourceClip();
+                        mc && m_playing && timelineMs >= mc->clip.trimOutMs) {
+                        QMetaObject::invokeMethod(m_controller, "pause", Qt::QueuedConnection);
+                        seekSource(mc->clip.trimOutMs, false);
+                    }
                     return;
                 }
                 m_lastTimelineMs = timelineMs;
@@ -2589,6 +2615,8 @@ void MainWindow::trimAtPlayhead(bool in)
 void MainWindow::addMarkAtPlayhead()
 {
     // In a Media tab file previewed, on the file (an audio file takes none).
+    if (markSourceClip(true)) // clip mode: the selected clip's
+        return;
     if (previewing())
         m_project->mediaPool()->addMark(m_sourcePath, m_sourcePositionMs, m_sourceMarks);
     else if (const ClipItem *c = m_timeline->clipById(m_clipId))
@@ -2597,6 +2625,8 @@ void MainWindow::addMarkAtPlayhead()
 
 void MainWindow::deleteMarkAtPlayhead()
 {
+    if (markSourceClip(false))
+        return;
     if (previewing())
         m_project->mediaPool()->removeMarkNear(m_sourcePath, m_sourcePositionMs, m_sourceMarks);
     else if (const ClipItem *c = m_timeline->clipById(m_clipId))
@@ -2836,6 +2866,10 @@ void MainWindow::setupKeyboardShortcuts()
 {
     // The player bar's buttons do what these keys do.
     const auto playPause = [this] {
+        // A clip selected in clip mode, at its out: from its in again.
+        if (const MediaClip *mc = selectedSourceClip();
+            mc && !m_playing && m_sourcePositionMs >= mc->clip.trimOutMs - 1000.0 / m_sourceFps)
+            seekSource(mc->clip.trimInMs, false);
         QMetaObject::invokeMethod(m_controller, "togglePlay", Qt::QueuedConnection);
     };
     // In a Media tab file previewed, they move in it (stepSource): a file
@@ -2939,9 +2973,19 @@ void MainWindow::setupKeyboardShortcuts()
 
     const QString edit = tr("Editing");
     addKey(edit, tr("Set the trim in / out point at the playhead"),
-           {QKeySequence(Qt::Key_BracketLeft)}, [this] { trimAtPlayhead(true); });
-    addKey(edit, QString(), {QKeySequence(Qt::Key_BracketRight)},
-           [this] { trimAtPlayhead(false); });
+           {QKeySequence(Qt::Key_BracketLeft)}, [this] {
+               if (!trimSourceClipAtPlayhead(true))
+                   trimAtPlayhead(true);
+           });
+    addKey(edit, QString(), {QKeySequence(Qt::Key_BracketRight)}, [this] {
+        if (!trimSourceClipAtPlayhead(false))
+            trimAtPlayhead(false);
+    });
+    addKey(edit,
+           tr("In a 360 video's preview (clip mode): start a clip at the playhead / end the "
+              "selected clip there"),
+           {QKeySequence(Qt::Key_I)}, [this] { startSourceClip(); });
+    addKey(edit, QString(), {QKeySequence(Qt::Key_O)}, [this] { endSourceClip(); });
     addKey(edit, tr("Restore: give the selected audio / overlay clip, else the video clip, its "
                     "full length"),
            {QKeySequence(Qt::Key_R)}, [this] { clearTrim(); });
@@ -2971,6 +3015,10 @@ void MainWindow::setupKeyboardShortcuts()
                }
                if (m_fullScreen) {
                    setFullScreenView(false);
+                   return;
+               }
+               if (selectedSourceClip()) { // clip mode: back to the video
+                   selectSourceClip(0, false);
                    return;
                }
                if (previewing()) {
@@ -3004,6 +3052,8 @@ void MainWindow::setupKeyboardShortcuts()
            tr("Set a keyframe at the playhead: the selected overlay's look, else the "
               "current view"),
            {QKeySequence(Qt::Key_K)}, [this] {
+               if (keySourceClip(KeyEdit::Set)) // clip mode: the selected clip's
+                   return;
                leaveSource(); // the timeline's view and playhead
                if (selectedOverlayClip())
                    setOverlayKeyAtPlayhead();
@@ -3016,6 +3066,8 @@ void MainWindow::setupKeyboardShortcuts()
            tr("Delete the keyframe at the playhead: the selected overlay's, else the "
               "reframe one"),
            {QKeySequence(Qt::SHIFT | Qt::Key_K)}, [this] {
+               if (keySourceClip(KeyEdit::Delete))
+                   return;
                leaveSource(); // the timeline's view and playhead
                if (selectedOverlayClip())
                    deleteOverlayKeyAtPlayhead();
@@ -3026,6 +3078,8 @@ void MainWindow::setupKeyboardShortcuts()
     addKey(reframe,
            tr("Delete all keyframes: the selected overlay's, else the video clip's reframe ones"),
            {QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_K)}, [this] {
+               if (keySourceClip(KeyEdit::Clear))
+                   return;
                leaveSource(); // the timeline's view and playhead
                if (selectedOverlayClip())
                    clearOverlayKeys();
@@ -3187,6 +3241,13 @@ void MainWindow::splitAtPlayhead()
 
 void MainWindow::deleteAtPlayhead()
 {
+    // Clip mode: the selected clip (undoable), never the timeline hidden
+    // under it.
+    if (inClipMode()) {
+        if (const MediaClip *mc = selectedSourceClip())
+            m_project->mediaPool()->removeClip(mc->id);
+        return;
+    }
     // Keys selected in a clip's key lane go first: never the clip itself.
     if (m_timelineWidget->hasKeySelection()) {
         m_timelineWidget->deleteSelectedKeys();
@@ -3482,8 +3543,14 @@ void MainWindow::addClipFiles(const QStringList &paths, int index)
                                               probe.lens_guards);
         // The marks set on the file in the Media tab's preview: a copy, the
         // clip's own from now on.
-        if (const MediaItem *item = m_project->mediaPool()->item(path))
+        // So are its own stabilization and colour, once it has them.
+        if (const MediaItem *item = m_project->mediaPool()->item(path)) {
             m_timeline->setClipMarks(id, item->marks, item->hiddenMarks);
+            if (item->settings) {
+                m_timeline->setClipStabilization(id, item->settings->stabilization);
+                m_timeline->setClipColor(id, item->settings->color);
+            }
+        }
         if (wasEmpty) {
             m_clipPath = path;
             m_fps = m->fps;

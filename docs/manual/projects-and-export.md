@@ -242,6 +242,9 @@ recorded (see [The timeline](timeline.md)).
 **File ▸ Export flat video…** (`Ctrl+E`) turns the timeline (all of it, or
 a part you pick on it) into a normal, flat MP4 video that plays anywhere.
 
+In clip mode, with a clip selected, `Ctrl+E` exports that clip on its own
+instead ([Clip mode](main-window.md#clip-mode)).
+
 <img src="images/export-dialog.jpg" width="489" alt="The Export Flat Video dialog">
 
 1. Choose **File ▸ Export flat video…**.

@@ -153,7 +153,16 @@ each is in its document in [`formats/`](formats/README.md).
 - **Clip mode**: cut clips out of a recording and export each one on its
   own, without the timeline -- for footage that is only stitched,
   reframed and stabilized here and edited further in another program.
-  Planned, not started.
+  Built (all three steps below): a video's own settings
+  (`MediaItem::settings`), clips in the media pool (`MediaClip`, saved in
+  their video's media entry, format 24), clip mode's strip
+  (`src/ui/ClipModeWidget`, `src/ui/MainWindowClips.cpp`) and a clip's
+  export as a one-clip timeline. Left: folding a video's clips in the
+  Media tab (they're always open) and the grid's fold arrow; while a clip
+  is shown, the sidebar's Reframe, Split screen, Effects and Privacy tabs
+  still show the timeline's clip (only Stabilization and Colour follow
+  it); a video only in clip mode isn't measured (sync fine-tune, seam),
+  as measurements run on timeline clips.
   - *A video's own settings.* Each 360° video in the **Media** tab has its
     own stabilization and colour, saved in the project and undoable. Its
     preview uses them (today it borrows the last timeline clip's

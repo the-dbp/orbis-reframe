@@ -11,6 +11,7 @@
 #include "../core/ReframeTrack.h"
 
 class Timeline;
+struct ClipItem;
 
 // Each main-track clip's reframe paths, split and colour grade, copied for
 // the playback thread: provider() gives a presented frame the view of its
@@ -22,8 +23,10 @@ class FrameViewCache {
 public:
     FrameViewCache();
 
-    // GUI thread: copy every main-track clip's path and grade.
-    void update(const Timeline &timeline);
+    // GUI thread: copy every main-track clip's path and grade, and `look`'s
+    // (a Media tab file previewed): its grade alone when `lookOnly` (the
+    // view stays the user's), else all of it (a clip in clip mode).
+    void update(const Timeline &timeline, const ClipItem *look = nullptr, bool lookOnly = true);
     // While the user drags the view, frames leave it alone (a clip with
     // keys would otherwise pull it back every frame).
     void setDragging(bool dragging);
@@ -46,6 +49,7 @@ private:
         color::Grade grade;
         pane::Split split;
         std::array<ReframeTrack, pane::kMaxPanes - 1> panes; // ClipItem::panes
+        bool gradeOnly = false;
     };
     struct Shared {
         std::mutex mx;

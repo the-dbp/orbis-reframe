@@ -153,6 +153,7 @@ public:
         ThumbnailRole,               // QImage
         CountRole,                   // int: a folder's file count (list only)
         PreviewRole,                 // int: Preview, the file previewed (setPreview)
+        ClipIdRole,                  // int: a clip cut from the file (MediaClip); 0 for the file
     };
     enum class Preview { None, Paused, Playing };
     enum class ViewMode { List, Grid };
@@ -178,6 +179,8 @@ public:
     // none), and whether it plays: its play button stays up, as pause
     // while it plays.
     void setPreview(const QString &path, bool playing);
+    // The clip selected in clip mode (0: none): framed like the file shown.
+    void setPreviewClip(int clipId);
 
     // The view the files are shown in; the selection carries over.
     ViewMode viewMode() const { return m_viewMode; }
@@ -198,6 +201,8 @@ public:
     // The selected files (folder rows left out), in the shown view's order.
     QStringList selectedPaths() const;
     void selectPaths(const QStringList &paths);
+    // The selected clips (MediaClip ids), in the shown view's order.
+    QList<int> selectedClipIds() const;
 
 signals:
     void importFilesRequested();
@@ -214,6 +219,14 @@ signals:
     // Preview this file (its play button, Space), or play / pause it if
     // it's the one previewed.
     void previewRequested(const QString &path);
+    // A 360 video's clips, listed under it (after it in the grid): a click
+    // on one opens it in clip mode; right-click, its menu (MainWindow's);
+    // Add to timeline / a double-click, a copy of it on the timeline.
+    void clipOpenRequested(int clipId);
+    void clipMenuRequested(int clipId, const QPoint &globalPos);
+    void clipsAddRequested(const QList<int> &clipIds);
+    // Create clips… on a 360 video: its preview, clip mode.
+    void createClipsRequested(const QString &path);
     // The view, the backup-audio filter and the views' zooms changed
     // (remembered per user).
     void viewModeChanged(ViewMode mode);
@@ -236,6 +249,7 @@ private:
     void applyMode(const QString &path, const QString &mode, int read);
     void removeSelected();
     void showInFileManager();
+    void showContextMenu(QWidget *view, const QPoint &pos);
 
     MediaPool *m_pool;
     MediaPoolList *m_list = nullptr;
@@ -251,12 +265,14 @@ private:
     QAction *m_removeAction = nullptr;
     QAction *m_trashAction = nullptr;
     QAction *m_deleteAction = nullptr;
+    QAction *m_createClipsAction = nullptr;
     ThumbnailProvider m_thumbnailProvider;
     ModeProvider m_modeProvider;
     ViewMode m_viewMode = ViewMode::List;
     bool m_showBackupAudio = false;
     QSet<QString> m_inUse;
     QString m_previewPath;
+    int m_previewClip = 0;
     Preview m_preview = Preview::None;
     QSet<QString> m_collapsed; // folders closed by the user
     QHash<QString, QImage> m_thumbnails; // by path; null = none (yet) to be had

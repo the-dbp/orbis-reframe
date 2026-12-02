@@ -367,6 +367,9 @@ signals:
     // .insv files dropped from a file manager: inserted on the main track at
     // position `index`, in order.
     void clipFilesDropped(const QStringList &paths, int index);
+    // Clips cut from videos in the Media tab (MediaClip ids, the
+    // media::kClipMimeType drag), at the cut nearest the pointer.
+    void mediaClipsDropped(const QList<int> &clipIds, int index);
     void clipSelected(int clipId); // a video clip clicked; 0 = a click on empty space
     void transitionSelected(int leftClipId); // a transition's box clicked
     void transitionRemoveRequested(int leftClipId);

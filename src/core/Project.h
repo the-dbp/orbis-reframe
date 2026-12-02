@@ -201,7 +201,13 @@ public:
     // "preset" or "lut", "strength"}) came after 0.10.0 with no new version:
     // 0.10.0 reads 23 and leaves an effect it doesn't know out, with a
     // message.
-    static constexpr int kFormatVersion = 23;
+    // 24: clip mode. A 360 video's own stabilization and colour in the
+    // media list ("media": [{..., "stabilization": {...}, "color": {...}}],
+    // as a clip's; MediaItem::settings), and the clips cut from it ("clips":
+    // [{"id", "name", "trimInMs", "trimOutMs", "reframe", ...}], a timeline
+    // clip's edits; MediaClip), written only when a video has them.
+    static constexpr int kFormatVersion = 24;
+    static constexpr int kMediaSettingsFormatVersion = 24;
     static constexpr int kEffectsFormatVersion = 23;
     static constexpr int kViewShapeFormatVersion = 23;
     static constexpr int kPartsFormatVersion = 22;
